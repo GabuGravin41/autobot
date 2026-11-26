@@ -1,0 +1,19 @@
+# Rust
+/target
+Cargo.lock
+
+# Node / Benchmarks
+node_modules/
+npm-debug.log*
+.npm/
+
+# Runtime / Test artifacts
+*.sock
+*.log
+/tmp/
+benchmarks/results/*.jsonl
+benchmarks/profiles/
+.env
+.DS_Store
+__pycache__/
+*.pyc
