@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Embedded Notes Frame</title>
+  <style>
+    body { font-family: sans-serif; margin: 10px; background: #f8fafc; }
+    input { padding: 5px; width: 220px; }
+    button { padding: 5px 10px; margin-left: 6px; }
+  </style>
+</head>
+<body>
+  <label for="iframe-note-input">Iframe Note</label>
+  <input id="iframe-note-input" type="text" value="" />
+  <button id="iframe-save-btn" type="button">Save Iframe Note</button>
+  <div id="iframe-status" role="status">Iframe Idle</div>
+  <script>
+    document.getElementById('iframe-save-btn').addEventListener('click', async () => {
+      const iframeNote = document.getElementById('iframe-note-input').value;
+      const res = await fetch('/api/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ iframeNote }),
+      });
+      if (res.ok) {
+        document.getElementById('iframe-status').textContent = 'Iframe Saved';
+      }
+    });
+  </script>
+</body>
+</html>
