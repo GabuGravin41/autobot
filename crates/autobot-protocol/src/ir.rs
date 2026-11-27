@@ -210,6 +210,38 @@ impl Rect {
     }
 }
 
+/// Calibrated mapping from browser ViewportCssPixels to X11RootPixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ViewportCalibration {
+    pub window_x: i32,
+    pub window_y: i32,
+    pub viewport_offset_x: i32,
+    pub viewport_offset_y: i32,
+    pub device_pixel_ratio: f64,
+}
+
+/// Convert a browser ViewportCssPixels rect into X11RootPixels using explicit calibration metadata.
+pub fn viewport_to_x11_root(rect: &Rect, cal: &ViewportCalibration) -> Result<Rect, String> {
+    if rect.coordinate_space != CoordinateSpace::ViewportCssPixels {
+        return Err(format!(
+            "viewport_to_x11_root expects ViewportCssPixels, got {:?}",
+            rect.coordinate_space
+        ));
+    }
+    let dpr = if cal.device_pixel_ratio > 0.0 {
+        cal.device_pixel_ratio
+    } else {
+        1.0
+    };
+    Ok(Rect {
+        x: cal.window_x + cal.viewport_offset_x + ((rect.x as f64) * dpr).round() as i32,
+        y: cal.window_y + cal.viewport_offset_y + ((rect.y as f64) * dpr).round() as i32,
+        width: ((rect.width as f64) * dpr).round().max(1.0) as u32,
+        height: ((rect.height as f64) * dpr).round().max(1.0) as u32,
+        coordinate_space: CoordinateSpace::X11RootPixels,
+    })
+}
+
 /// Derived spatial relations computed lazily from Rect geometry (never precomputed O(N^2)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

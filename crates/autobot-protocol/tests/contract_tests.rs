@@ -3,9 +3,9 @@ use autobot_protocol::action::{
     Precondition, UiAction,
 };
 use autobot_protocol::ir::{
-    compute_spatial_relations, Capability, CoordinateSpace, EvidenceEnvelope, EvidenceFreshness,
-    NodeRef, NodeState, PropertyObs, PropertyStatus, ProviderKind, Rect, SpatialRelation, TriState,
-    UiNode, UiRole,
+    compute_spatial_relations, viewport_to_x11_root, Capability, CoordinateSpace, EvidenceEnvelope,
+    EvidenceFreshness, NodeRef, NodeState, PropertyObs, PropertyStatus, ProviderKind, Rect,
+    SpatialRelation, TriState, UiNode, UiRole, ViewportCalibration,
 };
 use autobot_protocol::policy::{classify_action_risk, PolicyMode, RiskTier};
 use autobot_protocol::rpc::{
@@ -195,4 +195,31 @@ fn action_request_and_evidence_level_serialization() {
     assert!(!ActionStatus::DispatchAcknowledged.is_confirmed());
     assert!(ActionStatus::RejectedStale.is_rejected_before_dispatch());
     assert!(EvidenceLevel::E2EffectConfirmed > EvidenceLevel::E1UiConfirmed);
+}
+
+#[test]
+fn viewport_to_x11_root_calibration_math() {
+    let css_rect = Rect {
+        x: 100,
+        y: 50,
+        width: 80,
+        height: 30,
+        coordinate_space: CoordinateSpace::ViewportCssPixels,
+    };
+    let cal = ViewportCalibration {
+        window_x: 200,
+        window_y: 40,
+        viewport_offset_x: 0,
+        viewport_offset_y: 88, // Chrome tab + address bar
+        device_pixel_ratio: 1.5,
+    };
+    let root = viewport_to_x11_root(&css_rect, &cal).expect("convert");
+    assert_eq!(root.coordinate_space, CoordinateSpace::X11RootPixels);
+    assert_eq!(root.x, 350);
+    assert_eq!(root.y, 203);
+    assert_eq!(root.width, 120);
+    assert_eq!(root.height, 45);
+
+    // Must reject already-X11 rects to prevent double conversion!
+    assert!(viewport_to_x11_root(&root, &cal).is_err());
 }

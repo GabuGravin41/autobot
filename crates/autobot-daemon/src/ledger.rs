@@ -1012,15 +1012,28 @@ impl EvidenceLedger {
                     && n.state.visible.is_true()
                     && !n.state.occluded.is_true()
                     && !n.capabilities.is_empty()
-                    && (modal_name
+                    && modal_name
                         .as_deref()
                         .zip(n.landmark.as_deref())
                         .map(|(mn, lm)| lm.eq_ignore_ascii_case(mn))
                         .unwrap_or(false)
-                        || matches!(n.role, UiRole::Button) && modal.is_some())
             })
             .cloned()
             .collect();
+        // Fallback only if modal controls lack a matching landmark
+        if controls.is_empty() && modal.is_some() {
+            controls = g
+                .nodes
+                .values()
+                .filter(|n| {
+                    n.surface_id == surface_id
+                        && n.state.visible.is_true()
+                        && !n.state.occluded.is_true()
+                        && matches!(n.role, UiRole::Button)
+                })
+                .cloned()
+                .collect();
+        }
         controls.sort_by(|a, b| a.r#ref.id.cmp(&b.r#ref.id));
         controls.truncate(6);
         (modal, controls)

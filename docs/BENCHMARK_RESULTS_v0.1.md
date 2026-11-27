@@ -119,3 +119,21 @@ Following our architecture audit against the Cerebrum/Cerebellum + Unix CLI + ED
 5. **Labeled Set-of-Mark Visual Evidence (`ui view --annotate`):**
    - Added a zero-dependency built-in 5×7 bitmap font renderer in `providers/x11.rs` stamping high-contrast crimson `[N_1F8]`/`[N_1FA]` symbolic badges directly onto captured window PNGs from live AT-SPI2 geometry (visually verified on the Option-B GTK3 fixture).
 
+---
+
+## 8. v0.2-beta Qualitative Step: Cross-App Workflow (Chrome ↔ Native GTK3) & AT-SPI `EditableText`
+
+1. **Zero-Focus-Race Native Desktop Text Entry (`providers/atspi.rs`):**
+   - Implemented `TextProxy::get_text(0, -1)` (with password redaction) and `EditableTextProxy::set_text_contents` / `insert_text` over AT-SPI2 D-Bus.
+   - Native GTK3 textboxes now support `ui act <ref> --action set_value --value "..." --expect "value=..."` directly over D-Bus without synthetic keystrokes or shared-desktop focus-race windows.
+2. **Calibrated Coordinate Transform (`autobot-protocol/src/ir.rs`):**
+   - Added `ViewportCalibration` and `viewport_to_x11_root` (type-checked `ViewportCssPixels → X11RootPixels`, rejecting double conversions) covered by unit tests.
+3. **Environment Diagnostics (`ui doctor`) & Agent Skill (`skills/autobot-computer-use/SKILL.md`):**
+   - `ui doctor` verifies socket, daemon health, X11 session, Chrome Native Host manifest, and proactively warns when IDE/Electron terminals export `NO_AT_BRIDGE=1`.
+4. **End-to-End Cross-Application Workflow (`benchmarks/runner/run_cross_app_workflow.mjs`):**
+   - Single `autobotd` session operating **Google Chrome** + **Native Linux Mint GTK3 App** simultaneously (global `toolkit-accessibility` strictly `false`):
+     - App 1 (Chrome): hit modal occlusion → caught real `find_modal_controls` bug (off-viewport button sorted ahead of modal controls) and fixed it → 1-turn `RESOLVE_OCCLUDING_MODAL` recovery → bash `&&` chain updated form & verified persistence.
+     - App 2 (GTK3): transferred verified value from Chrome into native `"Project Name"` entry via AT-SPI `EditableText` (`ui_confirmed`), then chained checkbox ON → Apply button → 450ms delayed save via bash `&&`.
+     - Independent ground truth verified on both Chrome server API and GTK3 AT-SPI readback (`100% pass`, 0 coordinates, 0 mouse movements).
+
+

@@ -38,6 +38,8 @@ struct Cli {
 enum Commands {
     /// Check daemon health, sequence, accessibility status, and connected providers
     Status,
+    /// Run local environment diagnostics (daemon socket, Option B a11y, NO_AT_BRIDGE, Chrome native host)
+    Doctor,
     /// List observable windows and browser surfaces
     Windows,
     /// Inspect a surface with compact semantic projection
@@ -178,6 +180,10 @@ fn run_cli_command(
     cmd: Commands,
 ) -> Result<i32, String> {
     match cmd {
+        Commands::Doctor => {
+            run_doctor(socket, as_json);
+            return Ok(0);
+        }
         Commands::Status => {
             let val = client::call_rpc(socket, "ui.status", serde_json::json!({}))?;
             if as_json {
@@ -437,6 +443,47 @@ fn run_cli_command(
         Commands::Mcp | Commands::NativeHost { .. } => unreachable!(),
     }
     Ok(0)
+}
+
+fn run_doctor(socket: &PathBuf, as_json: bool) {
+    let no_at_bridge = std::env::var("NO_AT_BRIDGE").ok();
+    let display = std::env::var("DISPLAY").ok();
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let nm_manifest = PathBuf::from(&home)
+        .join(".config/google-chrome/NativeMessagingHosts/com.autobot.native.json");
+    let nm_registered = nm_manifest.exists();
+    let daemon_status = client::call_rpc(socket, "ui.status", serde_json::json!({}));
+
+    let report = serde_json::json!({
+        "socket_path": socket.display().to_string(),
+        "socket_exists": socket.exists(),
+        "daemon_reachable": daemon_status.is_ok(),
+        "display": display,
+        "xdg_session_type": session_type,
+        "no_at_bridge_env": no_at_bridge,
+        "no_at_bridge_warning": no_at_bridge.as_deref() == Some("1"),
+        "chrome_native_host_registered": nm_registered,
+        "chrome_native_host_manifest": nm_manifest.display().to_string(),
+        "daemon_status": daemon_status.ok(),
+    });
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        return;
+    }
+
+    println!("AUTOBOT DOCTOR");
+    println!("  Socket:        {} (exists={})", socket.display(), socket.exists());
+    println!("  Daemon:        {}", if report["daemon_reachable"].as_bool().unwrap_or(false) { "REACHABLE" } else { "NOT RUNNING (start with `autobotd --foreground`)" });
+    println!("  Display:       {:?} (session={:?})", display, session_type);
+    if report["no_at_bridge_warning"].as_bool().unwrap_or(false) {
+        println!("  WARNING:       NO_AT_BRIDGE=1 is set in this shell (common in IDE/Electron terminals).");
+        println!("                 Unset NO_AT_BRIDGE when launching per-process Option-B GTK3 apps!");
+    } else {
+        println!("  NO_AT_BRIDGE:  clean (unset or 0)");
+    }
+    println!("  Chrome Host:   {} ({})", if nm_registered { "REGISTERED" } else { "NOT REGISTERED (optional; run extensions/chrome/install_native_host.sh)" }, nm_manifest.display());
 }
 
 fn parse_expect_expr(expr: &str) -> Result<Postcondition, String> {

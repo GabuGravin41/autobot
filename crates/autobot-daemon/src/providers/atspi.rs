@@ -3,6 +3,8 @@ use crate::providers::DispatchOutcome;
 use atspi::proxy::accessible::{AccessibleProxy, ObjectRefExt};
 use atspi::proxy::action::ActionProxy;
 use atspi::proxy::component::ComponentProxy;
+use atspi::proxy::editable_text::EditableTextProxy;
+use atspi::proxy::text::TextProxy;
 use atspi::{AccessibilityConnection, CoordType, ObjectRefOwned, Role, State};
 use autobot_protocol::action::{ExecutorKind, UiAction};
 use autobot_protocol::ir::{
@@ -239,6 +241,38 @@ impl AtSpiProvider {
             if keep_node {
                 let bus_str = obj_ref.name().map(|n| n.as_str()).unwrap_or("");
                 let source_object_id = format!("{}|{}", bus_str, obj_ref.path());
+
+                let value = if is_sensitive {
+                    PropertyObs::redacted("atspi_password")
+                } else if interfaces.contains(atspi::Interface::Text)
+                    && matches!(
+                        ui_role,
+                        UiRole::TextField | UiRole::TextArea | UiRole::Status
+                    )
+                {
+                    if let Some(bus_name) = obj_ref.name() {
+                        if let Ok(builder) = TextProxy::builder(zbus_conn)
+                            .destination(bus_name.as_str())
+                            .and_then(|b| b.path(obj_ref.path().as_str()))
+                        {
+                            if let Ok(tp) = builder.build().await {
+                                match tp.get_text(0, -1).await {
+                                    Ok(txt) => PropertyObs::observed(txt, "atspi_text"),
+                                    Err(_) => PropertyObs::not_exposed(),
+                                }
+                            } else {
+                                PropertyObs::not_exposed()
+                            }
+                        } else {
+                            PropertyObs::not_exposed()
+                        }
+                    } else {
+                        PropertyObs::not_exposed()
+                    }
+                } else {
+                    PropertyObs::not_exposed()
+                };
+
                 out.push(UiNode {
                     r#ref: NodeRef::new("pending", 1, 1),
                     surface_id: surface_id.to_string(),
@@ -249,11 +283,7 @@ impl AtSpiProvider {
                     role: ui_role,
                     name,
                     description: desc,
-                    value: if is_sensitive {
-                        PropertyObs::redacted("atspi_password")
-                    } else {
-                        PropertyObs::not_exposed()
-                    },
+                    value,
                     state: NodeState {
                         visible: TriState::from_bool(
                             states.contains(State::Visible) && states.contains(State::Showing),
@@ -414,6 +444,87 @@ impl AtSpiProvider {
                             reason: format!("AT-SPI do_action D-Bus error: {e}"),
                         }
                     }
+                }
+            }
+            UiAction::SetValue { value, .. } => {
+                let edit_proxy = match EditableTextProxy::builder(zbus_conn)
+                    .destination(bus_name.to_string())
+                    .and_then(|b| b.path(obj_path.to_string()))
+                {
+                    Ok(b) => match b.build().await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return DispatchOutcome::NotDispatched {
+                                reason: format!("AT-SPI EditableTextProxy error: {e}"),
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        return DispatchOutcome::NotDispatched {
+                            reason: format!("AT-SPI EditableTextProxy builder error: {e}"),
+                        }
+                    }
+                };
+                match edit_proxy.set_text_contents(value).await {
+                    Ok(true) => DispatchOutcome::Acknowledged {
+                        executor: ExecutorKind::AtSpi,
+                        detail: "AT-SPI EditableText::set_text_contents succeeded (zero focus race)".to_string(),
+                    },
+                    Ok(false) => DispatchOutcome::NotDispatched {
+                        reason: "AT-SPI set_text_contents returned false".to_string(),
+                    },
+                    Err(e) => DispatchOutcome::OutcomeUnknown {
+                        reason: format!("AT-SPI set_text_contents D-Bus error: {e}"),
+                    },
+                }
+            }
+            UiAction::TypeText { text, .. } => {
+                if !states.contains(State::Focused) {
+                    return DispatchOutcome::RejectedFocusMismatch {
+                        reason: "AT-SPI target does not hold State::Focused at dispatch time".to_string(),
+                    };
+                }
+                let edit_proxy = match EditableTextProxy::builder(zbus_conn)
+                    .destination(bus_name.to_string())
+                    .and_then(|b| b.path(obj_path.to_string()))
+                {
+                    Ok(b) => match b.build().await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return DispatchOutcome::NotDispatched {
+                                reason: format!("AT-SPI EditableTextProxy error: {e}"),
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        return DispatchOutcome::NotDispatched {
+                            reason: format!("AT-SPI EditableTextProxy builder error: {e}"),
+                        }
+                    }
+                };
+                let caret = if let Ok(builder) = TextProxy::builder(zbus_conn)
+                    .destination(bus_name.to_string())
+                    .and_then(|b| b.path(obj_path.to_string()))
+                {
+                    if let Ok(tp) = builder.build().await {
+                        tp.caret_offset().await.unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                match edit_proxy.insert_text(caret, text, text.len() as i32).await {
+                    Ok(true) => DispatchOutcome::Acknowledged {
+                        executor: ExecutorKind::AtSpi,
+                        detail: "AT-SPI EditableText::insert_text succeeded".to_string(),
+                    },
+                    Ok(false) => DispatchOutcome::NotDispatched {
+                        reason: "AT-SPI insert_text returned false".to_string(),
+                    },
+                    Err(e) => DispatchOutcome::OutcomeUnknown {
+                        reason: format!("AT-SPI insert_text D-Bus error: {e}"),
+                    },
                 }
             }
             UiAction::Focus => {
