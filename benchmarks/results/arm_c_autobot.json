@@ -1,0 +1,161 @@
+{
+  "arm": "C_AutoBot_v2",
+  "repeats": 3,
+  "results": [
+    {
+      "id": "T01_form_edit_and_save",
+      "description": "Edit email, toggle notifications, select Pro plan, click scoped Save (E1 UI confirmed)",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 864,
+      "note": "ok"
+    },
+    {
+      "id": "T02_duplicate_save_ambiguity",
+      "description": "Unscoped SemanticLocator for \"Save\" MUST return rejected_ambiguous with 2 candidates",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 691,
+      "note": "Found 2 Save buttons; requires --within scope"
+    },
+    {
+      "id": "T03_dynamic_rerender_stale_ref",
+      "description": "Observe \"Apply Update\", DOM destroys & replaces button in-place; acting on old NodeRef MUST return rejected_stale",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 723,
+      "note": "rejected_stale: Element 'el_11' is detached or no longer exists in live DOM"
+    },
+    {
+      "id": "T04_modal_occlusion_guard",
+      "description": "Open modal over Account Save button; acting on background NodeRef MUST return rejected_occluded",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 761,
+      "note": "rejected_occluded"
+    },
+    {
+      "id": "T05_delayed_async_save",
+      "description": "Save with 600ms server delay; wait engine confirms via event without fixed sleep",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 1354,
+      "note": "ok"
+    },
+    {
+      "id": "T06_optimistic_ui_revert_trap",
+      "description": "UI optimistically shows \"Saved\" immediately, then 409 reverts after 300ms; StableFor MUST catch revert -> not_confirmed",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 1057,
+      "note": "not_confirmed: Optimistic UI revert detected during 500ms stability window: text_contains expected 'Saved', observed 'Settings'"
+    },
+    {
+      "id": "T07_focus_steal_typing_guard",
+      "description": "Focus email field, toast steals focus before type_text; MUST return rejected_focus_mismatch with 0 leaked keystrokes",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 733,
+      "note": "rejected_focus_mismatch"
+    },
+    {
+      "id": "T08_disabled_to_enabled_wait",
+      "description": "Arm delayed button (enables after 350ms), wait for enabled state via event broker, then activate",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 1100,
+      "note": "ok"
+    },
+    {
+      "id": "T09_off_viewport_scroll_save",
+      "description": "Set off-viewport Footer Notes & activate Save Notes (auto-scrolls safely inside runtime)",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 757,
+      "note": "ok"
+    },
+    {
+      "id": "T10_open_shadow_dom_widget",
+      "description": "Toggle checkbox & click Commit Shadow inside open Shadow DOM",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 845,
+      "note": "ok"
+    },
+    {
+      "id": "T11_nested_iframe_form",
+      "description": "Fill and submit form inside nested same-origin iframe via unified AutoBot handles",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 777,
+      "note": "ok"
+    },
+    {
+      "id": "T12_secret_redaction_check",
+      "description": "Default `ui inspect` compact projection MUST redact password value AND stay compact",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 708,
+      "payloadBytes": 2688,
+      "note": "compact projection=2688 bytes (redacted=true)"
+    },
+    {
+      "id": "T13_spa_navigation_epoch_invalidation",
+      "description": "SPA pushState increments document epoch and invalidates all pre-navigation NodeRefs",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 795,
+      "note": "rejected_stale"
+    },
+    {
+      "id": "T14_opaque_canvas_honest_uncertainty",
+      "description": "Attempting semantic activate on opaque <canvas> MUST refuse honestly (not_dispatched), never fabricate confirmation",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 686,
+      "note": "not_dispatched"
+    }
+  ]
+}

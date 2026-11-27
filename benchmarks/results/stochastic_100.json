@@ -1,0 +1,32 @@
+{
+  "trials": 100,
+  "passed": 100,
+  "failed": 0,
+  "staleDispatches": 0,
+  "wrongTargetClicks": 0,
+  "wrongFocusLeaks": 0,
+  "falseConfirmations": 0,
+  "byMode": {
+    "clean_delayed": {
+      "total": 25,
+      "passed": 25
+    },
+    "rerender_stale": {
+      "total": 25,
+      "passed": 25
+    },
+    "optimistic_revert": {
+      "total": 25,
+      "passed": 25
+    },
+    "focus_steal": {
+      "total": 25,
+      "passed": 25
+    }
+  },
+  "failures": [],
+  "p50Ms": 256,
+  "p95Ms": 530,
+  "passRatePct": 100,
+  "ruleOfThreeUpperBoundPct": 3
+}

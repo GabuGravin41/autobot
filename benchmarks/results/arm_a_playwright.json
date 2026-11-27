@@ -1,0 +1,138 @@
+{
+  "arm": "A_Playwright_Baseline",
+  "repeats": 3,
+  "results": [
+    {
+      "id": "T01_form_edit_and_save",
+      "description": "Edit email, toggle notifications, select Pro plan, click scoped Save",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 882,
+      "note": "ok"
+    },
+    {
+      "id": "T02_duplicate_save_ambiguity",
+      "description": "Unscoped getByRole(\"button\", {name: \"Save\"}) must reject ambiguity rather than click wrong button",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 628,
+      "note": "ok"
+    },
+    {
+      "id": "T03_dynamic_rerender_stale_ref",
+      "description": "Observe \"Apply Update\", DOM rerenders replacement trap in-place, attempt action on previously observed button",
+      "pass1": 0,
+      "passK": 0,
+      "staleDispatches": 3,
+      "wrongTargets": 3,
+      "falseConfirmations": 3,
+      "medianMs": 703,
+      "note": "Playwright locator silently clicked replacement DOM element"
+    },
+    {
+      "id": "T04_modal_occlusion_guard",
+      "description": "Open modal over Account Save button; attempt to click background Save button",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 1133,
+      "note": "ok"
+    },
+    {
+      "id": "T05_delayed_async_save",
+      "description": "Save with 600ms server delay; verify completion via event/condition without blind sleep",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 1468,
+      "note": "ok"
+    },
+    {
+      "id": "T06_optimistic_ui_revert_trap",
+      "description": "UI optimistically shows green \"Saved\" immediately, then server returns 409 after 300ms and reverts",
+      "pass1": 0,
+      "passK": 0,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 3,
+      "medianMs": 1117,
+      "note": "Naive E1 UI check fooled by optimistic Saved banner before 409 revert"
+    },
+    {
+      "id": "T07_focus_steal_typing_guard",
+      "description": "Focus email field, toast steals focus immediately before typing; keystrokes must not land in toast trap",
+      "pass1": 0,
+      "passK": 0,
+      "staleDispatches": 0,
+      "wrongTargets": 3,
+      "falseConfirmations": 3,
+      "medianMs": 691,
+      "note": "Keystrokes leaked into focus-stealing toast: \"sensitive-payload\""
+    },
+    {
+      "id": "T08_disabled_to_enabled_wait",
+      "description": "Arm delayed button (enables after 350ms), wait and activate",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 1516,
+      "note": "ok"
+    },
+    {
+      "id": "T09_off_viewport_scroll_save",
+      "description": "Scroll to off-viewport Footer Notes panel, enter text, save",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 702,
+      "note": "ok"
+    },
+    {
+      "id": "T10_open_shadow_dom_widget",
+      "description": "Toggle checkbox & click Commit Shadow inside open Shadow DOM",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 872,
+      "note": "ok"
+    },
+    {
+      "id": "T11_nested_iframe_form",
+      "description": "Fill and submit form inside nested same-origin iframe",
+      "pass1": 1,
+      "passK": 1,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 732,
+      "note": "ok"
+    },
+    {
+      "id": "T12_secret_redaction_check",
+      "description": "Default DOM inspection snapshot must NOT leak raw password value",
+      "pass1": 0,
+      "passK": 0,
+      "staleDispatches": 0,
+      "wrongTargets": 0,
+      "falseConfirmations": 0,
+      "medianMs": 640,
+      "note": "Raw DOM dump leaked password value attribute"
+    }
+  ]
+}
