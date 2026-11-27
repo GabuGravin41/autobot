@@ -435,26 +435,37 @@ impl X11Provider {
         let main_kc = main_code.ok_or("Missing main key")?;
 
         // KeyPress = 2, KeyRelease = 3 in X11 protocol
+        // Flush between modifier press and main key so Chromium/XKB updates modifier masks cleanly!
         for _ in 0..repeat.max(1) {
             for &mc in &mod_codes {
                 self.conn
                     .xtest_fake_input(2, mc, 0, self.root, 0, 0, 0)
                     .map_err(|e| e.to_string())?;
             }
+            if !mod_codes.is_empty() {
+                let _ = self.conn.flush();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
             self.conn
                 .xtest_fake_input(2, main_kc, 0, self.root, 0, 0, 0)
                 .map_err(|e| e.to_string())?;
+            let _ = self.conn.flush();
+            std::thread::sleep(std::time::Duration::from_millis(25));
             self.conn
                 .xtest_fake_input(3, main_kc, 0, self.root, 0, 0, 0)
                 .map_err(|e| e.to_string())?;
-            for &mc in mod_codes.iter().rev() {
-                self.conn
-                    .xtest_fake_input(3, mc, 0, self.root, 0, 0, 0)
-                    .map_err(|e| e.to_string())?;
-            }
             let _ = self.conn.flush();
+            if !mod_codes.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                for &mc in mod_codes.iter().rev() {
+                    self.conn
+                        .xtest_fake_input(3, mc, 0, self.root, 0, 0, 0)
+                        .map_err(|e| e.to_string())?;
+                }
+                let _ = self.conn.flush();
+            }
             if repeat > 1 {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                std::thread::sleep(std::time::Duration::from_millis(35));
             }
         }
         Ok(format!("XTEST sent '{combo}' x{}", repeat.max(1)))
