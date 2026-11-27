@@ -68,10 +68,10 @@ function parseTabId(surfaceId) {
 
 async function requestActiveTabSnapshot() {
   try {
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const tabs = await chrome.tabs.query({ active: true });
     for (const tab of tabs) {
-      if (tab.id != null) {
-        chrome.tabs.sendMessage(tab.id, { type: 'request_snapshot', tabId: tab.id }).catch(() => {});
+      if (tab.id != null && tab.url && /^https?:\/\//.test(tab.url)) {
+        chrome.tabs.sendMessage(tab.id, { type: 'request_snapshot', tabId: tab.id }, { frameId: 0 }).catch(() => {});
       }
     }
   } catch {}
@@ -84,7 +84,7 @@ async function handleDaemonMessage(msg) {
   if (msg.type === 'request_snapshot') {
     const tabId = parseTabId(msg.surface_id);
     if (tabId != null) {
-      chrome.tabs.sendMessage(tabId, { type: 'request_snapshot', tabId }).catch(() => {});
+      chrome.tabs.sendMessage(tabId, { type: 'request_snapshot', tabId }, { frameId: 0 }).catch(() => {});
     } else {
       requestActiveTabSnapshot();
     }
@@ -104,7 +104,7 @@ async function handleDaemonMessage(msg) {
     }
 
     try {
-      const resp = await chrome.tabs.sendMessage(tabId, msg);
+      const resp = await chrome.tabs.sendMessage(tabId, msg, { frameId: 0 });
       if (resp && resp.type === 'action_response') {
         sendToDaemon(resp);
       } else {
@@ -139,6 +139,12 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
 
 chrome.tabs.onActivated.addListener(() => {
   requestActiveTabSnapshot();
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status === 'complete' && tab.url && /^https?:\/\//.test(tab.url)) {
+    chrome.tabs.sendMessage(tabId, { type: 'request_snapshot', tabId }, { frameId: 0 }).catch(() => {});
+  }
 });
 
 chrome.runtime.onStartup.addListener(() => connectNative());

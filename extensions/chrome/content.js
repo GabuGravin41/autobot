@@ -378,11 +378,47 @@
     }
   }
 
+  function nodePriority(n) {
+    if (n.modal || n.role === 'dialog' || n.role === 'alert') return 0;
+    if (n.focused) return 1;
+    if (
+      n.role === 'button' ||
+      n.role === 'textbox' ||
+      n.role === 'password' ||
+      n.role === 'textarea' ||
+      n.role === 'checkbox' ||
+      n.role === 'radio' ||
+      n.role === 'combobox' ||
+      n.role === 'tab' ||
+      n.role === 'menuitem'
+    ) {
+      return n.visible ? 2 : 5;
+    }
+    if (n.role === 'status' || n.role === 'canvas') return 3;
+    if (n.role === 'link') {
+      const inViewport =
+        n.visible &&
+        Array.isArray(n.rect) &&
+        n.rect[1] >= -100 &&
+        n.rect[1] <= window.innerHeight + 200;
+      return inViewport ? 4 : 6;
+    }
+    return 7;
+  }
+
+  const MAX_SNAPSHOT_NODES = 350;
+
   function buildSnapshot(surfaceId) {
     const activeEl = deepActiveElement(document);
-    const nodes = [];
+    let nodes = [];
     if (document.body) {
       collectFromRoot(document.body, 'frame_main', null, activeEl, nodes);
+    }
+    // Bound huge real-world DOMs (e.g., 1,700-link Wikipedia articles) at the source
+    // so Native Messaging frames stay compact (<100 KB) and fast!
+    if (nodes.length > MAX_SNAPSHOT_NODES) {
+      nodes.sort((a, b) => nodePriority(a) - nodePriority(b));
+      nodes = nodes.slice(0, MAX_SNAPSHOT_NODES);
     }
     return {
       type: 'snapshot',
