@@ -96,3 +96,26 @@ Verified on the live Linux Mint 21.3 Cinnamon desktop (`tests/test_phase_c_deskt
 3. **Browser-to-X11 coordinate calibration deferred:** `ChromeDom` semantic actions work without coordinate mapping; calibrated `ViewportCssPixels → X11RootPixels` conversion (accounting for Cinnamon window frames, Chrome tab/address/bookmark bars, zoom, and HiDPI scaling) is not yet implemented for `XTEST` clicks inside Chrome.
 4. **Closed Shadow DOM & cross-origin `<iframe>` internals:** Honestly skipped by `content.js` due to browser security boundaries; requires either an authorized browser-level mechanism or on-demand visual fallback (`ui view`).
 5. **AT-SPI2 coverage depends on app toolkits:** Native apps launched under Option B without `atk-bridge` (or with `NO_AT_BRIDGE=1`) and canvas-heavy apps (KiCad PCB canvas, Blender) expose limited or empty AT-SPI trees.
+
+---
+
+## 7. v0.2-alpha Qualitative Step: AI-Native Cerebellum Upgrades
+
+Following our architecture audit against the Cerebrum/Cerebellum + Unix CLI + EDL design vision, we implemented and verified four qualitative upgrades:
+
+1. **EDL-Style `RepairHint`s + Unix Exit Codes (`0/2/3/4/5`):**
+   - `ActionResult` now emits structured `RepairHint`s (`RESOLVE_OCCLUDING_MODAL`, `STALE_REPLACEMENT_OBSERVED`, `FOCUS_HELD_BY_OTHER`, `DISAMBIGUATE_TARGET`, `OBSERVED_APP_STATUS`, `DO_NOT_BLIND_RETRY`).
+   - Default CLI text mode exits with Unix semantic codes (`0` confirmed, `2` pre-dispatch rejection, `3` policy confirmation needed, `4` post-dispatch failure/timeout, `5` `outcome_unknown`), enabling native bash `ui act ... && ui act ...` pipelines.
+2. **Compact AI-Native `ui mcp` Projections:**
+   - `ui mcp` now renders compact text projections by default (`format: "json"` optional), reducing MCP inspection payload size from `9,380 B` (JSON) to **`831 B`** (**11.3× smaller**).
+3. **Messy Real-World Web Engine (`benchmarks/runner/run_messy_web_torture.mjs`):**
+   - Verified `<div>`-soup clickable leaf controls (`<div data-action><svg><title>Export CSV</title>`), icon-only `<svg aria-label>` buttons, `contenteditable="true"` rich editors + `press_key Enter` chained via bash `&&`, 1-turn React-portal modal recovery directly via `RESOLVE_OCCLUDING_MODAL` hint, and `STALE_REPLACEMENT_OBSERVED` hints without auto-clicking traps.
+4. **Priority-Bounded Inspection on Live Untouched Public Web (`https://en.wikipedia.org/wiki/Unix`):**
+   - Real-world testing caught an RPC `1 MiB` overflow on Wikipedia's ~1,700-link DOM. Adding priority-bounded `InspectRequest::max_nodes` (default `120`, prioritizing modals → focused → visible form controls → links) and clean `MESSAGE_TOO_LARGE` error framing resolved it:
+     - Raw HTML: `532,912 B`
+     - `ui inspect --interactive-only`: **`7,037 B`** (**75.7× smaller**)
+     - `ui find` (Unix pull model): **`205 B`** (**2,600× smaller**)
+     - Live search input edit: `ui_confirmed` in **`163 ms`**
+5. **Labeled Set-of-Mark Visual Evidence (`ui view --annotate`):**
+   - Added a zero-dependency built-in 5×7 bitmap font renderer in `providers/x11.rs` stamping high-contrast crimson `[N_1F8]`/`[N_1FA]` symbolic badges directly onto captured window PNGs from live AT-SPI2 geometry (visually verified on the Option-B GTK3 fixture).
+

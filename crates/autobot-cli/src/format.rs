@@ -81,6 +81,23 @@ pub fn format_snapshot(snap: &UiSnapshot) -> String {
         if let Some(ref url) = s.url {
             out.push_str(&format!("  URL: {url}\n"));
         }
+        // Surface any active modal prominently at the top so the LLM sees it immediately!
+        for modal in snap.nodes.iter().filter(|n| {
+            n.surface_id == s.id
+                && n.state.visible.is_true()
+                && (n.state.modal.is_true()
+                    || matches!(
+                        n.role,
+                        autobot_protocol::ir::UiRole::Dialog | autobot_protocol::ir::UiRole::Alert
+                    ))
+        }) {
+            out.push_str(&format!(
+                "  ACTIVE_MODAL: [{}] {} \"{}\"\n",
+                modal.r#ref.to_token(),
+                modal.role.as_str(),
+                modal.name.as_deref().unwrap_or("")
+            ));
+        }
         let mut by_landmark: BTreeMap<String, Vec<&UiNode>> = BTreeMap::new();
         for n in snap.nodes.iter().filter(|n| n.surface_id == s.id) {
             let group = n
@@ -193,6 +210,18 @@ pub fn format_action_result(r: &ActionResult) -> String {
     }
     if let Some(ref chg) = r.confirmation_challenge {
         out.push_str(&format!("CONFIRMATION_CHALLENGE: {chg}\n"));
+    }
+    if !r.repair_hints.is_empty() {
+        out.push_str("REPAIR_HINTS:\n");
+        for h in &r.repair_hints {
+            out.push_str(&format!("  ! [{}] {}\n", h.code, h.summary));
+            if !h.related_refs.is_empty() {
+                out.push_str(&format!("    related: {}\n", h.related_refs.join(", ")));
+            }
+            if let Some(ref cmd) = h.suggested_command {
+                out.push_str(&format!("    next: `{cmd}`\n"));
+            }
+        }
     }
     for v in &r.postcondition_verdicts {
         out.push_str(&format!(

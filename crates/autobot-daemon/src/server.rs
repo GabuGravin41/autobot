@@ -201,6 +201,9 @@ impl DaemonState {
                     .and_then(|nr| self.ledger.validate_handle(nr).ok())
                     .and_then(|(n, _)| n.geometry);
                 let annotations = if params.annotate {
+                    if let Some(ref atspi) = self.atspi {
+                        let _ = atspi.refresh_into_ledger(&self.ledger).await;
+                    }
                     self.ledger.surface_node_boxes(&surface_id)
                 } else {
                     Vec::new()
@@ -373,10 +376,20 @@ async fn handle_unix_client(stream: UnixStream, state: Arc<DaemonState>) {
             ),
         };
 
-        if let Ok(out_line) = encode_rpc_line(&response) {
-            if write_half.write_all(out_line.as_bytes()).await.is_err() {
-                return;
+        let out_line = match encode_rpc_line(&response) {
+            Ok(line) => line,
+            Err(e) => {
+                let err_resp = RpcResponse::err(
+                    response.id,
+                    ErrorCode::MessageTooLarge,
+                    "Response exceeded 1 MiB RPC safety cap; narrow query with --max-nodes or `ui find`",
+                    Some(e.to_string()),
+                );
+                encode_rpc_line(&err_resp).unwrap_or_else(|_| "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Response too large\"}}\n".to_string())
             }
+        };
+        if write_half.write_all(out_line.as_bytes()).await.is_err() {
+            return;
         }
     }
 }

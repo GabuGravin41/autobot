@@ -122,6 +122,10 @@
   function computeRole(el) {
     const explicit = el.getAttribute('role');
     if (explicit) return explicit.toLowerCase();
+    if (el.isContentEditable && el.getAttribute('contenteditable') !== 'false') {
+      const parentEditable = el.parentElement?.isContentEditable;
+      if (!parentEditable) return 'textbox';
+    }
     const tag = el.tagName.toLowerCase();
     if (tag === 'button') return 'button';
     if (tag === 'a' && el.hasAttribute('href')) return 'link';
@@ -141,6 +145,29 @@
       if (t === 'radio') return 'radio';
       if (t === 'button' || t === 'submit' || t === 'reset') return 'button';
       return 'textbox';
+    }
+    // Div-soup rescue: clickable non-semantic leaf controls (React/Tailwind/MUI patterns)
+    if (tag === 'div' || tag === 'span' || tag === 'li') {
+      const hasInteractiveChild = Boolean(
+        el.querySelector('button,a[href],input,select,textarea,[role="button"],[role="link"],[tabindex="0"]')
+      );
+      if (!hasInteractiveChild) {
+        const hasClickHint =
+          el.hasAttribute('onclick') ||
+          el.getAttribute('tabindex') === '0' ||
+          el.hasAttribute('aria-haspopup') ||
+          (el.dataset?.action != null);
+        if (hasClickHint) return 'button';
+        const win = el.ownerDocument?.defaultView || window;
+        const style = win.getComputedStyle(el);
+        if (style?.cursor === 'pointer' && el.children.length <= 2) {
+          const txt = (el.textContent || '').trim();
+          const hasIcon = Boolean(el.querySelector('svg,img'));
+          if ((txt.length > 0 && txt.length <= 48) || hasIcon) {
+            return 'button';
+          }
+        }
+      }
     }
     return 'generic';
   }
@@ -178,17 +205,41 @@
       return parentLabel.textContent.trim();
     }
 
-    const placeholder = el.getAttribute('placeholder');
+    const placeholder = el.getAttribute('placeholder') || el.getAttribute('data-placeholder');
     if (placeholder && placeholder.trim()) return placeholder.trim();
 
-    const title = el.getAttribute('title');
+    const title = el.getAttribute('title') || el.getAttribute('data-tooltip');
     if (title && title.trim()) return title.trim();
 
+    // Icon-only button rescue: img[alt], svg > title, svg[aria-label], data-testid
+    const imgAlt = el.querySelector?.('img[alt]')?.getAttribute('alt')?.trim();
+    if (imgAlt) return imgAlt;
+    const svgTitle = el.querySelector?.('svg title')?.textContent?.trim();
+    if (svgTitle) return svgTitle;
+    const svgAria = el.querySelector?.('svg[aria-label]')?.getAttribute('aria-label')?.trim();
+    if (svgAria) return svgAria;
+
     const tag = el.tagName.toLowerCase();
-    if (tag === 'button' || tag === 'a' || tag === 'h1' || tag === 'h2' || tag === 'h3' || el.getAttribute('role') === 'status' || el.getAttribute('role') === 'alert') {
+    const role = el.getAttribute('role') || '';
+    if (
+      tag === 'button' ||
+      tag === 'a' ||
+      tag === 'h1' ||
+      tag === 'h2' ||
+      tag === 'h3' ||
+      role === 'button' ||
+      role === 'status' ||
+      role === 'alert' ||
+      role === 'menuitem' ||
+      role === 'tab' ||
+      ((tag === 'div' || tag === 'span' || tag === 'li') && computeRole(el) === 'button')
+    ) {
       const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
       if (txt) return txt.slice(0, 160);
     }
+
+    const testId = el.getAttribute('data-testid');
+    if (testId && testId.trim()) return testId.trim();
     return null;
   }
 
@@ -274,6 +325,8 @@
           if (!sensitive) {
             if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
               val = el.value ?? '';
+            } else if (el.isContentEditable) {
+              val = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400);
             } else if (role === 'status' || role === 'alert') {
               val = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
             }
@@ -427,18 +480,35 @@
         }
       } else if (actionType === 'set_value') {
         el.focus();
-        el.value = action.value;
-        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        if (el.isContentEditable) {
+          el.textContent = action.value;
+        } else {
+          el.value = action.value;
+        }
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: action.value }));
         el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
       } else if (actionType === 'select_option') {
         el.value = action.value;
         el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
       } else if (actionType === 'type_text') {
-        const cur = el.value || '';
-        el.value = cur + action.text;
-        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        if (el.isContentEditable) {
+          el.textContent = (el.textContent || '') + action.text;
+        } else {
+          const cur = el.value || '';
+          el.value = cur + action.text;
+        }
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: action.text }));
         el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      } else if (actionType === 'press_key') {
+        const key = action.key || 'Enter';
+        el.focus();
+        el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, composed: true, cancelable: true }));
+        el.dispatchEvent(new KeyboardEvent('keypress', { key, bubbles: true, composed: true, cancelable: true }));
+        el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, composed: true, cancelable: true }));
+        if (key === 'Enter' && el.form && typeof el.form.requestSubmit === 'function') {
+          el.form.requestSubmit();
+        }
       } else {
         return {
           type: 'action_response',
@@ -593,6 +663,29 @@
       });
       ws.addEventListener('error', (err) => reject(err));
     });
+  };
+
+  // Transport 3: Custom host-exposed bridge (CSP-safe test transport mirroring chrome.runtime)
+  window.__autobotConnectCustomBridge = (customSurfaceId = 'tab_custom') => {
+    surfaceId = customSurfaceId;
+    transportSend = (msg) => {
+      if (typeof window.__autobotBridgeSend === 'function') {
+        window.__autobotBridgeSend(JSON.stringify(msg));
+      }
+    };
+    window.__autobotBridgeReceive = (raw) => {
+      try {
+        const msg = JSON.parse(raw);
+        if (msg.type === 'request_snapshot') {
+          publishNow();
+        } else if (msg.type === 'action_command') {
+          const resp = executeCommand(msg);
+          transportSend(resp);
+          publishNow();
+        }
+      } catch {}
+    };
+    publishNow();
   };
 
   window.__autobotPublishNow = publishNow;

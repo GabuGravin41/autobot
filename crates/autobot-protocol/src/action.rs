@@ -32,6 +32,9 @@ pub enum UiAction {
         #[serde(default)]
         sensitive: bool,
     },
+    PressKey {
+        key: String,
+    },
     ScrollIntoView,
     ScrollBy {
         dx: i32,
@@ -48,6 +51,7 @@ impl UiAction {
             Self::SetValue { .. } => "set_value",
             Self::SelectOption { .. } => "select_option",
             Self::TypeText { .. } => "type_text",
+            Self::PressKey { .. } => "press_key",
             Self::ScrollIntoView => "scroll_into_view",
             Self::ScrollBy { .. } => "scroll_by",
         }
@@ -65,7 +69,7 @@ impl UiAction {
             Self::Focus | Self::SetChecked { .. } | Self::SetValue { .. } | Self::SelectOption { .. } | Self::ScrollIntoView => {
                 IdempotencyClass::ConditionallyIdempotent
             }
-            Self::Activate | Self::TypeText { .. } | Self::ScrollBy { .. } => {
+            Self::Activate | Self::TypeText { .. } | Self::PressKey { .. } | Self::ScrollBy { .. } => {
                 IdempotencyClass::NonIdempotent
             }
         }
@@ -191,6 +195,42 @@ impl ActionStatus {
                 | Self::NotDispatched
         )
     }
+
+    /// Unix-semantic exit codes enabling safe bash `&&` chaining:
+    /// 0 = confirmed / acked, 2 = pre-dispatch rejection, 3 = needs human confirmation,
+    /// 4 = post-dispatch failure / timeout / cancelled, 5 = outcome unknown (inspect before retry).
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::UiConfirmed
+            | Self::EffectConfirmed
+            | Self::ExternalEffectConfirmed
+            | Self::DispatchAcknowledged => 0,
+            Self::RejectedNotFound
+            | Self::RejectedAmbiguous
+            | Self::RejectedStale
+            | Self::RejectedPrecondition
+            | Self::RejectedFocusMismatch
+            | Self::RejectedOccluded => 2,
+            Self::NeedsConfirmation => 3,
+            Self::NotDispatched
+            | Self::NotConfirmed
+            | Self::TimedOut
+            | Self::Unverified
+            | Self::Cancelled => 4,
+            Self::OutcomeUnknown => 5,
+        }
+    }
+}
+
+/// EDL-inspired structured recovery guidance returned by the cerebellum on rejections/failures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairHint {
+    pub code: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -247,6 +287,8 @@ pub struct ActionResult {
     pub diagnostic: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ambiguous_candidates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_hints: Vec<RepairHint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation_challenge: Option<String>,
     pub deduplicated: bool,

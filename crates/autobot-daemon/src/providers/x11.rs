@@ -253,9 +253,12 @@ impl X11Provider {
             }
         }
 
-        // Draw crisp 2px red bounding boxes when annotate=true
-        for (_label, b) in annotations {
+        // Draw crisp 2px red Set-of-Mark bounding boxes + labeled pill badges when annotate=true
+        for (label, b) in annotations {
             if b.coordinate_space != CoordinateSpace::X11RootPixels {
+                continue;
+            }
+            if b.right() <= x || b.bottom() <= y || b.x >= x + w as i32 || b.y >= y + h as i32 {
                 continue;
             }
             let rx0 = (b.x - x).clamp(0, w as i32 - 1) as usize;
@@ -263,6 +266,8 @@ impl X11Provider {
             let rx1 = (b.right() - x).clamp(0, w as i32 - 1) as usize;
             let ry1 = (b.bottom() - y).clamp(0, h as i32 - 1) as usize;
             draw_rect_outline(&mut rgba, w as usize, h as usize, rx0, ry0, rx1, ry1);
+            let short_tag = label.split('@').next().unwrap_or(label);
+            draw_label_badge(&mut rgba, w as usize, h as usize, rx0, ry0, short_tag);
         }
 
         if let Some(parent) = out_path.parent() {
@@ -373,6 +378,77 @@ fn draw_rect_outline(
         set_px(x0.saturating_add(1), dy);
         set_px(x1, dy);
         set_px(x1.saturating_sub(1), dy);
+    }
+}
+
+/// Draw a high-contrast Set-of-Mark ID badge (`n_1f`) using a built-in 5x7 bitmap font.
+fn draw_label_badge(rgba: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, text: &str) {
+    let chars: Vec<char> = text.chars().take(10).collect();
+    if chars.is_empty() {
+        return;
+    }
+    let pad = 2usize;
+    let badge_w = chars.len() * 6 + pad * 2;
+    let badge_h = 7 + pad * 2;
+    let bx0 = x0.min(w.saturating_sub(badge_w));
+    let by0 = y0.min(h.saturating_sub(badge_h));
+
+    // Solid dark-crimson background pill for maximum legibility
+    for py in by0..(by0 + badge_h).min(h) {
+        for px in bx0..(bx0 + badge_w).min(w) {
+            let i = (py * w + px) * 4;
+            rgba[i] = 185;
+            rgba[i + 1] = 28;
+            rgba[i + 2] = 28;
+            rgba[i + 3] = 255;
+        }
+    }
+
+    for (ci, ch) in chars.iter().enumerate() {
+        let glyph = glyph_5x7(*ch);
+        let gx = bx0 + pad + ci * 6;
+        let gy = by0 + pad;
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..5 {
+                if (bits >> (4 - col)) & 1 == 1 {
+                    let px = gx + col;
+                    let py = gy + row;
+                    if px < w && py < h {
+                        let i = (py * w + px) * 4;
+                        rgba[i] = 255;
+                        rgba[i + 1] = 255;
+                        rgba[i + 2] = 255;
+                        rgba[i + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glyph_5x7(c: char) -> [u8; 7] {
+    match c.to_ascii_lowercase() {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'a' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'b' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'c' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'd' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'e' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'f' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'n' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'v' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        _ => [0x00, 0x0E, 0x11, 0x02, 0x04, 0x00, 0x04],
     }
 }
 

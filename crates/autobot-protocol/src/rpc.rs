@@ -163,7 +163,7 @@ pub struct UiStatus {
     pub chrome_ws_port: Option<u16>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InspectRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface_id: Option<String>,
@@ -175,10 +175,29 @@ pub struct InspectRequest {
     pub include_geometry: bool,
     #[serde(default)]
     pub interactive_only: bool,
+    #[serde(default = "default_max_nodes")]
+    pub max_nodes: usize,
+}
+
+impl Default for InspectRequest {
+    fn default() -> Self {
+        Self {
+            surface_id: None,
+            active: false,
+            depth: default_depth(),
+            include_geometry: false,
+            interactive_only: false,
+            max_nodes: default_max_nodes(),
+        }
+    }
 }
 
 fn default_depth() -> usize {
     4
+}
+
+fn default_max_nodes() -> usize {
+    120
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

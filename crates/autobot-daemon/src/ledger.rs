@@ -23,6 +23,9 @@ pub struct HandleEntry {
     pub source_object_id: String,
     pub surface_id: String,
     pub frame_id: Option<String>,
+    pub last_role: UiRole,
+    pub last_name: Option<String>,
+    pub last_landmark: Option<String>,
     pub invalidated: bool,
 }
 
@@ -439,11 +442,17 @@ impl EvidenceLedger {
                                 source_object_id: src_id.clone(),
                                 surface_id: surface_id.clone(),
                                 frame_id: node.frame_id.clone(),
+                                last_role: node.role.clone(),
+                                last_name: node.name.clone(),
+                                last_landmark: node.landmark.clone(),
                                 invalidated: false,
                             },
                         );
                         (nr, true, None)
                     } else {
+                        h.last_role = node.role.clone();
+                        h.last_name = node.name.clone();
+                        h.last_landmark = node.landmark.clone();
                         let nr = NodeRef::new(existing_id, h.generation, h.epoch);
                         (nr, false, prev)
                     }
@@ -462,6 +471,9 @@ impl EvidenceLedger {
                             source_object_id: src_id.clone(),
                             surface_id: surface_id.clone(),
                             frame_id: node.frame_id.clone(),
+                            last_role: node.role.clone(),
+                            last_name: node.name.clone(),
+                            last_landmark: node.landmark.clone(),
                             invalidated: false,
                         },
                     );
@@ -850,7 +862,21 @@ impl EvidenceLedger {
             })
             .collect();
 
-        nodes.sort_by(|a, b| a.r#ref.id.cmp(&b.r#ref.id));
+        // Prioritize high-signal interactive controls over massive link lists before bounding context!
+        nodes.sort_by(|a, b| {
+            node_projection_priority(a)
+                .cmp(&node_projection_priority(b))
+                .then_with(|| a.r#ref.id.cmp(&b.r#ref.id))
+        });
+
+        let total_nodes = nodes.len();
+        let cap = if req.max_nodes == 0 { 120 } else { req.max_nodes };
+        if total_nodes > cap {
+            nodes.truncate(cap);
+            warnings.push(format!(
+                "Projection bounded to {cap} of {total_nodes} nodes (high-signal controls prioritized). Use `ui find` to pull specific targets."
+            ));
+        }
 
         let relations: Vec<UiRelation> = g
             .relations
@@ -926,18 +952,182 @@ impl EvidenceLedger {
     }
 
     /// Find all current nodes on a surface with valid geometry (for Set-of-Mark `ui view --annotate`).
+    /// For X11 windows, also collects visible AT-SPI interactive boxes whose screen coordinates fall inside the window.
     pub fn surface_node_boxes(&self, surface_id: &str) -> Vec<(String, autobot_protocol::ir::Rect)> {
         let g = self.inner.read().unwrap();
-        g.nodes
+        let mut boxes: Vec<(String, autobot_protocol::ir::Rect)> = g
+            .nodes
             .values()
             .filter(|n| n.surface_id == surface_id && n.state.visible.is_true())
             .filter_map(|n| n.geometry.map(|r| (n.r#ref.to_token(), r)))
-            .collect()
+            .collect();
+
+        if boxes.is_empty() {
+            if let Some(win_bounds) = g.surfaces.get(surface_id).and_then(|s| s.bounds) {
+                for n in g.nodes.values() {
+                    if n.state.visible.is_true() && !n.capabilities.is_empty() {
+                        if let Some(r) = n.geometry {
+                            if r.coordinate_space == win_bounds.coordinate_space
+                                && !r.is_empty()
+                                && r.x >= win_bounds.x - 4
+                                && r.y >= win_bounds.y - 4
+                                && r.right() <= win_bounds.right() + 4
+                                && r.bottom() <= win_bounds.bottom() + 4
+                            {
+                                boxes.push((n.r#ref.to_token(), r));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        boxes.sort_by(|a, b| a.0.cmp(&b.0));
+        boxes
+    }
+
+    /// Look up historical metadata for a handle even after it has been invalidated (for RepairHints).
+    pub fn handle_meta(&self, public_id: &str) -> Option<HandleEntry> {
+        self.inner.read().unwrap().handles.get(public_id).cloned()
+    }
+
+    /// Find active modal dialogs/alerts and their visible non-occluded actionable controls on a surface.
+    pub fn find_modal_controls(&self, surface_id: &str) -> (Option<UiNode>, Vec<UiNode>) {
+        let g = self.inner.read().unwrap();
+        let modal = g
+            .nodes
+            .values()
+            .find(|n| {
+                n.surface_id == surface_id
+                    && n.state.visible.is_true()
+                    && (n.state.modal.is_true() || matches!(n.role, UiRole::Dialog | UiRole::Alert))
+            })
+            .cloned();
+
+        let modal_name = modal.as_ref().and_then(|m| m.name.clone());
+        let mut controls: Vec<UiNode> = g
+            .nodes
+            .values()
+            .filter(|n| {
+                n.surface_id == surface_id
+                    && n.state.visible.is_true()
+                    && !n.state.occluded.is_true()
+                    && !n.capabilities.is_empty()
+                    && (modal_name
+                        .as_deref()
+                        .zip(n.landmark.as_deref())
+                        .map(|(mn, lm)| lm.eq_ignore_ascii_case(mn))
+                        .unwrap_or(false)
+                        || matches!(n.role, UiRole::Button) && modal.is_some())
+            })
+            .cloned()
+            .collect();
+        controls.sort_by(|a, b| a.r#ref.id.cmp(&b.r#ref.id));
+        controls.truncate(6);
+        (modal, controls)
+    }
+
+    /// Find whichever node currently holds keyboard focus on a surface.
+    pub fn find_focused_node(&self, surface_id: &str) -> Option<UiNode> {
+        let g = self.inner.read().unwrap();
+        g.nodes
+            .values()
+            .find(|n| n.surface_id == surface_id && n.state.focused.is_true())
+            .cloned()
+    }
+
+    /// Find live nodes on a surface matching a stale handle's role/name (strictly for RepairHint inspection).
+    pub fn find_fresh_candidates_like(
+        &self,
+        surface_id: &str,
+        role: &UiRole,
+        name: Option<&str>,
+    ) -> Vec<UiNode> {
+        let g = self.inner.read().unwrap();
+        let mut out: Vec<UiNode> = g
+            .nodes
+            .values()
+            .filter(|n| {
+                n.surface_id == surface_id
+                    && &n.role == role
+                    && match (name, n.name.as_deref()) {
+                        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+                        (None, _) => true,
+                        _ => false,
+                    }
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.r#ref.id.cmp(&b.r#ref.id));
+        out.truncate(5);
+        out
+    }
+
+    /// Collect visible status/alert banner messages on a surface (for postcondition failure diagnostics).
+    pub fn find_status_messages(&self, surface_id: &str) -> Vec<String> {
+        let g = self.inner.read().unwrap();
+        let mut msgs: Vec<String> = g
+            .nodes
+            .values()
+            .filter(|n| {
+                n.surface_id == surface_id
+                    && n.state.visible.is_true()
+                    && matches!(n.role, UiRole::Status | UiRole::Alert)
+            })
+            .filter_map(|n| {
+                let txt = n
+                    .value
+                    .value
+                    .as_deref()
+                    .or(n.name.as_deref())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())?;
+                Some(txt.to_string())
+            })
+            .collect();
+        msgs.sort();
+        msgs.dedup();
+        msgs.truncate(4);
+        msgs
     }
 }
 
 impl Default for EvidenceLedger {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn node_projection_priority(n: &UiNode) -> u8 {
+    if n.state.modal.is_true() || matches!(n.role, UiRole::Dialog | UiRole::Alert) {
+        return 0;
+    }
+    if n.state.focused.is_true() {
+        return 1;
+    }
+    match n.role {
+        UiRole::Button
+        | UiRole::TextField
+        | UiRole::PasswordField
+        | UiRole::TextArea
+        | UiRole::CheckBox
+        | UiRole::RadioButton
+        | UiRole::ComboBox
+        | UiRole::Tab
+        | UiRole::MenuItem => {
+            if n.state.visible.is_true() {
+                2
+            } else {
+                5
+            }
+        }
+        UiRole::Status | UiRole::Heading | UiRole::Canvas => 3,
+        UiRole::Link => {
+            if n.state.visible.is_true() {
+                4
+            } else {
+                6
+            }
+        }
+        _ => 7,
     }
 }

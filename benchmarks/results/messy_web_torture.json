@@ -1,0 +1,11 @@
+{
+  "divSoupPassed": true,
+  "iconSvgPassed": true,
+  "contentEditableAndEnterChainPassed": true,
+  "portalOcclusionExitCode": 2,
+  "portalOneTurnRepairPassed": true,
+  "staleReplacementHintCode": "STALE_REPLACEMENT_OBSERVED",
+  "mcpCompactBytes": 831,
+  "mcpJsonBytes": 9380,
+  "mcpCompressionX": 11.3
+}

@@ -77,7 +77,7 @@ pub fn classify_action_risk(node: &UiNode, action: &UiAction, mode: PolicyMode) 
                 RiskTier::Caution
             }
         }
-        UiAction::Activate => {
+        UiAction::Activate | UiAction::PressKey { .. } => {
             if IRREVERSIBLE_KEYWORDS.iter().any(|k| label.contains(k)) {
                 RiskTier::Irreversible
             } else if DANGER_KEYWORDS.iter().any(|k| label.contains(k)) || node.sensitive {

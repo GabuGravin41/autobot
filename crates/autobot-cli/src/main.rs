@@ -26,6 +26,10 @@ struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     json: bool,
 
+    /// Return semantic non-zero exit codes even in --json mode (always enabled in default text mode for `&&` chaining)
+    #[arg(long, global = true, default_value_t = false)]
+    strict_exit: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -48,6 +52,8 @@ enum Commands {
         interactive_only: bool,
         #[arg(long, default_value_t = false)]
         include_geometry: bool,
+        #[arg(long, default_value_t = 120)]
+        max_nodes: usize,
     },
     /// Find UI controls matching semantic attributes
     Find {
@@ -146,21 +152,31 @@ fn main() {
     let socket = cli.socket.unwrap_or_else(client::default_socket_path);
 
     let res = match cli.command {
-        Commands::Mcp => mcp::run_mcp_stdio(&socket),
+        Commands::Mcp => mcp::run_mcp_stdio(&socket).map(|()| 0),
         Commands::NativeHost {
             allowed_origin,
             chrome_args,
-        } => native_host::run_native_host(&socket, allowed_origin.as_deref(), &chrome_args),
-        cmd => run_cli_command(&socket, cli.json, cmd),
+        } => native_host::run_native_host(&socket, allowed_origin.as_deref(), &chrome_args)
+            .map(|()| 0),
+        cmd => run_cli_command(&socket, cli.json, cli.strict_exit, cmd),
     };
 
-    if let Err(e) = res {
-        eprintln!("error: {e}");
-        std::process::exit(1);
+    match res {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
-fn run_cli_command(socket: &PathBuf, as_json: bool, cmd: Commands) -> Result<(), String> {
+fn run_cli_command(
+    socket: &PathBuf,
+    as_json: bool,
+    strict_exit: bool,
+    cmd: Commands,
+) -> Result<i32, String> {
     match cmd {
         Commands::Status => {
             let val = client::call_rpc(socket, "ui.status", serde_json::json!({}))?;
@@ -186,6 +202,7 @@ fn run_cli_command(socket: &PathBuf, as_json: bool, cmd: Commands) -> Result<(),
             depth,
             interactive_only,
             include_geometry,
+            max_nodes,
         } => {
             let req = InspectRequest {
                 surface_id: surface,
@@ -193,6 +210,7 @@ fn run_cli_command(socket: &PathBuf, as_json: bool, cmd: Commands) -> Result<(),
                 depth,
                 include_geometry,
                 interactive_only,
+                max_nodes,
             };
             let val = client::call_rpc(socket, "ui.inspect", serde_json::to_value(req).unwrap())?;
             if as_json {
@@ -268,6 +286,9 @@ fn run_cli_command(socket: &PathBuf, as_json: bool, cmd: Commands) -> Result<(),
                     text: value.ok_or("--value required for type_text")?,
                     sensitive,
                 },
+                "press_key" => UiAction::PressKey {
+                    key: value.ok_or("--value required for press_key (e.g. Enter, Escape, Tab)")?,
+                },
                 other => return Err(format!("Unsupported action '{other}'")),
             };
 
@@ -302,11 +323,15 @@ fn run_cli_command(socket: &PathBuf, as_json: bool, cmd: Commands) -> Result<(),
             };
 
             let val = client::call_rpc(socket, "ui.act", serde_json::to_value(req).unwrap())?;
+            let res: ActionResult = serde_json::from_value(val.clone()).map_err(|e| e.to_string())?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                if strict_exit {
+                    return Ok(res.status.exit_code());
+                }
             } else {
-                let res: ActionResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
                 print!("{}", format::format_action_result(&res));
+                return Ok(res.status.exit_code());
             }
         }
         Commands::Wait {
@@ -321,7 +346,7 @@ fn run_cli_command(socket: &PathBuf, as_json: bool, cmd: Commands) -> Result<(),
                         role: role.as_deref().map(UiRole::from_loose_str),
                         name,
                         exact_name: false,
-                        max_results: 20,
+                        max_results: 500,
                         ..Default::default()
                     },
                     substring: substr,
@@ -343,6 +368,10 @@ fn run_cli_command(socket: &PathBuf, as_json: bool, cmd: Commands) -> Result<(),
             };
             let val = client::call_rpc(socket, "ui.wait", serde_json::to_value(req).unwrap())?;
             println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            let status_str = val.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            if (!as_json || strict_exit) && status_str != "satisfied" {
+                return Ok(4);
+            }
         }
         Commands::Diff { since } => {
             let req = DiffRequest {
@@ -407,7 +436,7 @@ fn run_cli_command(socket: &PathBuf, as_json: bool, cmd: Commands) -> Result<(),
         }
         Commands::Mcp | Commands::NativeHost { .. } => unreachable!(),
     }
-    Ok(())
+    Ok(0)
 }
 
 fn parse_expect_expr(expr: &str) -> Result<Postcondition, String> {

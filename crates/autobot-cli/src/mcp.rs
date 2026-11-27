@@ -1,4 +1,9 @@
 use crate::client::call_rpc;
+use crate::format;
+use autobot_protocol::action::ActionResult;
+use autobot_protocol::diff::UiDiff;
+use autobot_protocol::ir::UiSnapshot;
+use autobot_protocol::rpc::{FindResult, UiStatus, WindowsResult};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -62,7 +67,15 @@ pub fn run_mcp_stdio(socket_path: &Path) -> Result<(), String> {
             }),
             "tools/call" => {
                 let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let mut args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let wants_json = args
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("json"))
+                    .unwrap_or(false);
+                if let Some(obj) = args.as_object_mut() {
+                    obj.remove("format");
+                }
                 let rpc_method = match tool_name {
                     "ui_status" => Some("ui.status"),
                     "ui_windows" => Some("ui.windows"),
@@ -78,17 +91,24 @@ pub fn run_mcp_stdio(socket_path: &Path) -> Result<(), String> {
                 };
                 match rpc_method {
                     Some(m) => match call_rpc(socket_path, m, args) {
-                        Ok(val) => json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "content": [{
-                                    "type": "text",
-                                    "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                                }],
-                                "isError": false
-                            }
-                        }),
+                        Ok(val) => {
+                            let rendered = if wants_json {
+                                serde_json::to_string_pretty(&val).unwrap_or_default()
+                            } else {
+                                render_compact_mcp(tool_name, &val)
+                            };
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "content": [{
+                                        "type": "text",
+                                        "text": rendered
+                                    }],
+                                    "isError": false
+                                }
+                            })
+                        }
                         Err(e) => json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
@@ -117,6 +137,30 @@ pub fn run_mcp_stdio(socket_path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn render_compact_mcp(tool_name: &str, val: &Value) -> String {
+    match tool_name {
+        "ui_status" => serde_json::from_value::<UiStatus>(val.clone())
+            .map(|s| format::format_status(&s))
+            .unwrap_or_else(|_| serde_json::to_string(val).unwrap_or_default()),
+        "ui_windows" => serde_json::from_value::<WindowsResult>(val.clone())
+            .map(|w| format::format_windows(&w))
+            .unwrap_or_else(|_| serde_json::to_string(val).unwrap_or_default()),
+        "ui_inspect" => serde_json::from_value::<UiSnapshot>(val.clone())
+            .map(|s| format::format_snapshot(&s))
+            .unwrap_or_else(|_| serde_json::to_string(val).unwrap_or_default()),
+        "ui_find" => serde_json::from_value::<FindResult>(val.clone())
+            .map(|f| format::format_find(&f))
+            .unwrap_or_else(|_| serde_json::to_string(val).unwrap_or_default()),
+        "ui_act" => serde_json::from_value::<ActionResult>(val.clone())
+            .map(|r| format::format_action_result(&r))
+            .unwrap_or_else(|_| serde_json::to_string(val).unwrap_or_default()),
+        "ui_diff" => serde_json::from_value::<UiDiff>(val.clone())
+            .map(|d| format::format_diff(&d))
+            .unwrap_or_else(|_| serde_json::to_string(val).unwrap_or_default()),
+        _ => serde_json::to_string_pretty(val).unwrap_or_default(),
+    }
 }
 
 fn tool_definitions() -> Value {

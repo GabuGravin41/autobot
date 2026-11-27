@@ -5,7 +5,7 @@ use crate::providers::x11::{parse_window_surface_id, X11Provider};
 use crate::providers::DispatchOutcome;
 use autobot_protocol::action::{
     ActionRequest, ActionResult, ActionStatus, ActionTarget, EvidenceLevel, Postcondition,
-    PostconditionVerdict, Precondition, UiAction, WaitRequest, WaitResult, WaitStatus,
+    PostconditionVerdict, Precondition, RepairHint, UiAction, WaitRequest, WaitResult, WaitStatus,
 };
 use autobot_protocol::ir::{NodeRef, ProviderKind, UiNode};
 use autobot_protocol::policy::{classify_action_risk, PolicyMode, RiskTier};
@@ -131,6 +131,12 @@ impl ActionEngine {
                     diff: Some(self.ledger.diff(from_seq)),
                     diagnostic: "Daemon is in emergency-stop state (`ui stop`); action refused before dispatch.".to_string(),
                     ambiguous_candidates: vec![],
+                    repair_hints: vec![RepairHint {
+                        code: "EMERGENCY_STOPPED".to_string(),
+                        summary: "Confirm it is safe to resume automation, then run `ui resume`.".to_string(),
+                        suggested_command: Some("ui resume".to_string()),
+                        related_refs: vec![],
+                    }],
                     confirmation_challenge: None,
                     deduplicated: false,
                 })
@@ -142,6 +148,7 @@ impl ActionEngine {
             ActionTarget::Ref(nr) => match self.ledger.validate_handle(nr) {
                 Ok(pair) => pair,
                 Err(HandleValidationError::Stale(msg)) => {
+                    let hints = self.build_stale_hints(nr);
                     return self
                         .record_result(simple_rejection(
                             &req,
@@ -153,11 +160,18 @@ impl ActionEngine {
                             Some(self.ledger.diff(from_seq)),
                             msg,
                             vec![],
+                            hints,
                             None,
                         ))
                         .await;
                 }
                 Err(HandleValidationError::NotFound(msg)) => {
+                    let hints = vec![RepairHint {
+                        code: "UNKNOWN_HANDLE".to_string(),
+                        summary: "Handle not found in current session. Inspect the active surface to obtain fresh handles.".to_string(),
+                        suggested_command: Some("ui inspect --active".to_string()),
+                        related_refs: vec![],
+                    }];
                     return self
                         .record_result(simple_rejection(
                             &req,
@@ -169,11 +183,18 @@ impl ActionEngine {
                             Some(self.ledger.diff(from_seq)),
                             format!("Unknown handle: {msg}"),
                             vec![],
+                            hints,
                             None,
                         ))
                         .await;
                 }
                 Err(HandleValidationError::ProviderStale(p)) => {
+                    let hints = vec![RepairHint {
+                        code: "PROVIDER_STALE".to_string(),
+                        summary: format!("Provider {p} disconnected or requires resync before acting."),
+                        suggested_command: Some("ui status".to_string()),
+                        related_refs: vec![],
+                    }];
                     return self
                         .record_result(simple_rejection(
                             &req,
@@ -185,6 +206,7 @@ impl ActionEngine {
                             Some(self.ledger.diff(from_seq)),
                             format!("Provider {p} partition is stale; resync required before acting"),
                             vec![],
+                            hints,
                             None,
                         ))
                         .await;
@@ -197,6 +219,12 @@ impl ActionEngine {
                     spatial_relation: None,
                 });
                 if found.matches.is_empty() {
+                    let hints = vec![RepairHint {
+                        code: "TARGET_NOT_FOUND".to_string(),
+                        summary: "No live control matched this SemanticLocator. Run `ui inspect --active` or retry `ui find --fuzzy`.".to_string(),
+                        suggested_command: Some("ui inspect --active".to_string()),
+                        related_refs: vec![],
+                    }];
                     return self
                         .record_result(simple_rejection(
                             &req,
@@ -208,6 +236,7 @@ impl ActionEngine {
                             Some(self.ledger.diff(from_seq)),
                             "Semantic locator matched 0 nodes".to_string(),
                             vec![],
+                            hints,
                             None,
                         ))
                         .await;
@@ -226,6 +255,28 @@ impl ActionEngine {
                             )
                         })
                         .collect();
+                    let hints = found
+                        .matches
+                        .iter()
+                        .take(3)
+                        .map(|m| {
+                            let scope = m.landmark.as_deref().unwrap_or(&m.surface_id);
+                            RepairHint {
+                                code: "DISAMBIGUATE_TARGET".to_string(),
+                                summary: format!(
+                                    "Candidate in '{}' -> [{}]",
+                                    scope,
+                                    m.r#ref.to_token()
+                                ),
+                                suggested_command: Some(format!(
+                                    "ui act {} --action {}",
+                                    m.r#ref.to_token(),
+                                    req.action.name()
+                                )),
+                                related_refs: vec![m.r#ref.to_token()],
+                            }
+                        })
+                        .collect();
                     return self
                         .record_result(simple_rejection(
                             &req,
@@ -240,6 +291,7 @@ impl ActionEngine {
                                 found.matches.len()
                             ),
                             summaries,
+                            hints,
                             None,
                         ))
                         .await;
@@ -248,6 +300,7 @@ impl ActionEngine {
                 match self.ledger.validate_handle(&nr) {
                     Ok(pair) => pair,
                     Err(e) => {
+                        let hints = self.build_stale_hints(&nr);
                         return self
                             .record_result(simple_rejection(
                                 &req,
@@ -259,6 +312,7 @@ impl ActionEngine {
                                 Some(self.ledger.diff(from_seq)),
                                 format!("Resolved target invalidated concurrently: {e:?}"),
                                 vec![],
+                                hints,
                                 None,
                             ))
                             .await;
@@ -298,6 +352,18 @@ impl ActionEngine {
                         None,
                         policy.reason,
                         vec![],
+                        vec![RepairHint {
+                            code: "HUMAN_APPROVAL_REQUIRED".to_string(),
+                            summary: format!(
+                                "Ask the human user to confirm {:?} action '{}' on '{}' (challenge={}).",
+                                policy.tier,
+                                req.action.name(),
+                                node.name.as_deref().unwrap_or("<unnamed>"),
+                                challenge_id
+                            ),
+                            suggested_command: None,
+                            related_refs: vec![node.r#ref.to_token()],
+                        }],
                         Some(challenge_id),
                     ))
                     .await;
@@ -317,6 +383,12 @@ impl ActionEngine {
                     None,
                     format!("Target {} is not visible", node.r#ref.to_token()),
                     vec![],
+                    vec![RepairHint {
+                        code: "TARGET_HIDDEN".to_string(),
+                        summary: "Target is hidden; scroll or open the parent section/tab before acting.".to_string(),
+                        suggested_command: Some(format!("ui act {} --action scroll_into_view", node.r#ref.to_token())),
+                        related_refs: vec![node.r#ref.to_token()],
+                    }],
                     None,
                 ))
                 .await;
@@ -333,11 +405,18 @@ impl ActionEngine {
                     None,
                     format!("Target {} is disabled", node.r#ref.to_token()),
                     vec![],
+                    vec![RepairHint {
+                        code: "TARGET_DISABLED".to_string(),
+                        summary: "Target is currently disabled; wait for it to become enabled or satisfy prerequisite fields.".to_string(),
+                        suggested_command: Some(format!("ui find --surface {} --enabled-only", handle.surface_id)),
+                        related_refs: vec![node.r#ref.to_token()],
+                    }],
                     None,
                 ))
                 .await;
         }
         if node.state.occluded.is_true() && !matches!(req.action, UiAction::ScrollIntoView) {
+            let hints = self.build_occlusion_hints(&handle.surface_id, &node.r#ref);
             return self
                 .record_result(simple_rejection(
                     &req,
@@ -349,6 +428,7 @@ impl ActionEngine {
                     Some(self.ledger.diff(from_seq)),
                     format!("Target {} is occluded (e.g. covered by modal/overlay)", node.r#ref.to_token()),
                     vec![],
+                    hints,
                     None,
                 ))
                 .await;
@@ -357,12 +437,18 @@ impl ActionEngine {
         // Explicit caller preconditions
         for pre in &req.preconditions {
             if let Some(fail_msg) = self.check_precondition(pre, &node, &handle) {
-                let status = if matches!(pre, Precondition::TargetFocused) {
-                    ActionStatus::RejectedFocusMismatch
+                let (status, hints) = if matches!(pre, Precondition::TargetFocused) {
+                    (
+                        ActionStatus::RejectedFocusMismatch,
+                        self.build_focus_hints(&handle.surface_id, &node.r#ref),
+                    )
                 } else if matches!(pre, Precondition::TargetNotOccluded) {
-                    ActionStatus::RejectedOccluded
+                    (
+                        ActionStatus::RejectedOccluded,
+                        self.build_occlusion_hints(&handle.surface_id, &node.r#ref),
+                    )
                 } else {
-                    ActionStatus::RejectedPrecondition
+                    (ActionStatus::RejectedPrecondition, vec![])
                 };
                 return self
                     .record_result(simple_rejection(
@@ -375,6 +461,7 @@ impl ActionEngine {
                         Some(self.ledger.diff(from_seq)),
                         fail_msg,
                         vec![],
+                        hints,
                         None,
                     ))
                     .await;
@@ -383,6 +470,7 @@ impl ActionEngine {
 
         // Focus safety gate for TypeText: target MUST report focused=True (never Unknown/False!)
         if matches!(req.action, UiAction::TypeText { .. }) && !node.state.focused.is_true() {
+            let hints = self.build_focus_hints(&handle.surface_id, &node.r#ref);
             return self
                 .record_result(simple_rejection(
                     &req,
@@ -398,6 +486,7 @@ impl ActionEngine {
                         node.state.focused
                     ),
                     vec![],
+                    hints,
                     None,
                 ))
                 .await;
@@ -419,6 +508,12 @@ impl ActionEngine {
                     None,
                     "Target is an opaque <canvas> with no semantic capabilities; use `ui view` for visual evidence or an application-specific adapter.".to_string(),
                     vec![],
+                    vec![RepairHint {
+                        code: "OPAQUE_CANVAS".to_string(),
+                        summary: "Capture an on-demand annotated screenshot crop via `ui view` to inspect visual contents.".to_string(),
+                        suggested_command: Some(format!("ui view --surface {} --annotate", handle.surface_id)),
+                        related_refs: vec![node.r#ref.to_token()],
+                    }],
                     None,
                 ))
                 .await;
@@ -474,6 +569,7 @@ impl ActionEngine {
             DispatchOutcome::Acknowledged { executor, detail } => (executor, detail),
             DispatchOutcome::RejectedStale { reason } => {
                 self.ledger.invalidate_handle(&node.r#ref);
+                let hints = self.build_stale_hints(&node.r#ref);
                 return self
                     .record_result(simple_rejection(
                         &req,
@@ -485,11 +581,13 @@ impl ActionEngine {
                         Some(self.ledger.diff(from_seq)),
                         reason,
                         vec![],
+                        hints,
                         None,
                     ))
                     .await;
             }
             DispatchOutcome::RejectedOccluded { reason } => {
+                let hints = self.build_occlusion_hints(&handle.surface_id, &node.r#ref);
                 return self
                     .record_result(simple_rejection(
                         &req,
@@ -501,11 +599,13 @@ impl ActionEngine {
                         Some(self.ledger.diff(from_seq)),
                         reason,
                         vec![],
+                        hints,
                         None,
                     ))
                     .await;
             }
             DispatchOutcome::RejectedFocusMismatch { reason } => {
+                let hints = self.build_focus_hints(&handle.surface_id, &node.r#ref);
                 return self
                     .record_result(simple_rejection(
                         &req,
@@ -517,6 +617,7 @@ impl ActionEngine {
                         Some(self.ledger.diff(from_seq)),
                         reason,
                         vec![],
+                        hints,
                         None,
                     ))
                     .await;
@@ -532,6 +633,7 @@ impl ActionEngine {
                         t0,
                         Some(self.ledger.diff(from_seq)),
                         reason,
+                        vec![],
                         vec![],
                         None,
                     ))
@@ -554,6 +656,12 @@ impl ActionEngine {
                         diff: Some(self.ledger.diff(from_seq)),
                         diagnostic: format!("OUTCOME_UNKNOWN (do NOT blind retry; inspect first): {reason}"),
                         ambiguous_candidates: vec![],
+                        repair_hints: vec![RepairHint {
+                            code: "DO_NOT_BLIND_RETRY".to_string(),
+                            summary: "Transport dropped across dispatch boundary. Inspect current state to verify whether the action took effect before taking any new action.".to_string(),
+                            suggested_command: Some(format!("ui inspect --surface {}", handle.surface_id)),
+                            related_refs: vec![node.r#ref.to_token()],
+                        }],
                         confirmation_challenge: None,
                         deduplicated: false,
                     })
@@ -580,6 +688,7 @@ impl ActionEngine {
                     diff: Some(self.ledger.diff(from_seq)),
                     diagnostic: format!("E0 dispatch acknowledged ({dispatch_detail}); no postconditions declared"),
                     ambiguous_candidates: vec![],
+                    repair_hints: vec![],
                     confirmation_challenge: None,
                     deduplicated: false,
                 })
@@ -603,6 +712,29 @@ impl ActionEngine {
             )
             .await;
 
+        let repair_hints = if matches!(final_status, ActionStatus::NotConfirmed | ActionStatus::TimedOut) {
+            let banners = self.ledger.find_status_messages(&handle.surface_id);
+            let mut h = Vec::new();
+            if !banners.is_empty() {
+                h.push(RepairHint {
+                    code: "OBSERVED_APP_STATUS".to_string(),
+                    summary: format!("Current status/alert banners on '{}': {}", handle.surface_id, banners.join(" | ")),
+                    suggested_command: Some(format!("ui inspect --surface {}", handle.surface_id)),
+                    related_refs: vec![node.r#ref.to_token()],
+                });
+            } else {
+                h.push(RepairHint {
+                    code: "INSPECT_POST_STATE".to_string(),
+                    summary: "Postcondition was not confirmed. Inspect current surface or diff before retrying.".to_string(),
+                    suggested_command: Some(format!("ui diff --since {}", from_seq)),
+                    related_refs: vec![node.r#ref.to_token()],
+                });
+            }
+            h
+        } else {
+            vec![]
+        };
+
         self.record_result(ActionResult {
             request_id: req.request_id,
             status: final_status,
@@ -618,6 +750,7 @@ impl ActionEngine {
             diff: Some(self.ledger.diff(from_seq)),
             diagnostic: diag,
             ambiguous_candidates: vec![],
+            repair_hints,
             confirmation_challenge: None,
             deduplicated: false,
         })
@@ -1096,6 +1229,130 @@ impl ActionEngine {
             }
         }
     }
+
+    fn build_occlusion_hints(&self, surface_id: &str, target: &NodeRef) -> Vec<RepairHint> {
+        let (modal, controls) = self.ledger.find_modal_controls(surface_id);
+        let mut hints = Vec::new();
+        if let Some(m) = modal {
+            let related: Vec<String> = controls
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} ({} \"{}\")",
+                        c.r#ref.to_token(),
+                        c.role.as_str(),
+                        c.name.as_deref().unwrap_or("")
+                    )
+                })
+                .collect();
+            let first_cmd = controls
+                .first()
+                .map(|c| format!("ui act {} --action activate", c.r#ref.to_token()));
+            hints.push(RepairHint {
+                code: "RESOLVE_OCCLUDING_MODAL".to_string(),
+                summary: format!(
+                    "Surface '{}' has active modal [{}] \"{}\". Handle or dismiss it before retrying {}.",
+                    surface_id,
+                    m.r#ref.to_token(),
+                    m.name.as_deref().unwrap_or("Dialog"),
+                    target.to_token()
+                ),
+                suggested_command: first_cmd,
+                related_refs: related,
+            });
+        } else {
+            hints.push(RepairHint {
+                code: "TARGET_OCCLUDED".to_string(),
+                summary: format!(
+                    "Target {} is covered by another element. Inspect '{}' to identify the overlay.",
+                    target.to_token(),
+                    surface_id
+                ),
+                suggested_command: Some(format!("ui inspect --surface {surface_id}")),
+                related_refs: vec![target.to_token()],
+            });
+        }
+        hints
+    }
+
+    fn build_stale_hints(&self, stale_ref: &NodeRef) -> Vec<RepairHint> {
+        let mut hints = Vec::new();
+        if let Some(meta) = self.ledger.handle_meta(&stale_ref.id) {
+            let candidates = self.ledger.find_fresh_candidates_like(
+                &meta.surface_id,
+                &meta.last_role,
+                meta.last_name.as_deref(),
+            );
+            if !candidates.is_empty() {
+                let rels: Vec<String> = candidates
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{} ({} \"{}\")",
+                            c.r#ref.to_token(),
+                            c.role.as_str(),
+                            c.name.as_deref().unwrap_or("")
+                        )
+                    })
+                    .collect();
+                hints.push(RepairHint {
+                    code: "STALE_REPLACEMENT_OBSERVED".to_string(),
+                    summary: format!(
+                        "Original handle {} ({} \"{}\") was detached/replaced and NOT auto-rebound. Verify intent before acting on fresh candidate(s).",
+                        stale_ref.to_token(),
+                        meta.last_role.as_str(),
+                        meta.last_name.as_deref().unwrap_or("")
+                    ),
+                    suggested_command: Some(format!("ui inspect --surface {}", meta.surface_id)),
+                    related_refs: rels,
+                });
+            } else {
+                hints.push(RepairHint {
+                    code: "REINSPECT_AFTER_STALE".to_string(),
+                    summary: format!(
+                        "Handle {} is stale (rerendered, removed, or navigated). Re-inspect '{}' for current handles.",
+                        stale_ref.to_token(),
+                        meta.surface_id
+                    ),
+                    suggested_command: Some(format!("ui inspect --surface {}", meta.surface_id)),
+                    related_refs: vec![],
+                });
+            }
+        }
+        hints
+    }
+
+    fn build_focus_hints(&self, surface_id: &str, target: &NodeRef) -> Vec<RepairHint> {
+        let mut hints = Vec::new();
+        if let Some(focused) = self.ledger.find_focused_node(surface_id) {
+            hints.push(RepairHint {
+                code: "FOCUS_HELD_BY_OTHER".to_string(),
+                summary: format!(
+                    "Focus is currently on [{}] {} \"{}\" (not {}). Re-focus target explicitly before typing.",
+                    focused.r#ref.to_token(),
+                    focused.role.as_str(),
+                    focused.name.as_deref().unwrap_or(""),
+                    target.to_token()
+                ),
+                suggested_command: Some(format!(
+                    "ui act {} --action focus --expect focused=true",
+                    target.to_token()
+                )),
+                related_refs: vec![focused.r#ref.to_token(), target.to_token()],
+            });
+        } else {
+            hints.push(RepairHint {
+                code: "FOCUS_UNVERIFIED".to_string(),
+                summary: format!("Focus could not be verified on {}. Focus it explicitly first.", target.to_token()),
+                suggested_command: Some(format!(
+                    "ui act {} --action focus --expect focused=true",
+                    target.to_token()
+                )),
+                related_refs: vec![target.to_token()],
+            });
+        }
+        hints
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1109,6 +1366,7 @@ fn simple_rejection(
     diff: Option<autobot_protocol::diff::UiDiff>,
     diagnostic: String,
     ambiguous_candidates: Vec<String>,
+    repair_hints: Vec<RepairHint>,
     confirmation_challenge: Option<String>,
 ) -> ActionResult {
     ActionResult {
@@ -1126,6 +1384,7 @@ fn simple_rejection(
         diff,
         diagnostic,
         ambiguous_candidates,
+        repair_hints,
         confirmation_challenge,
         deduplicated: false,
     }
