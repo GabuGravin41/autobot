@@ -1,0 +1,439 @@
+mod client;
+mod format;
+mod mcp;
+mod native_host;
+
+use autobot_protocol::action::{ActionRequest, ActionResult, ActionTarget, Postcondition, UiAction, WaitRequest};
+use autobot_protocol::diff::UiDiff;
+use autobot_protocol::ir::{NodeRef, SemanticLocator, UiRole, UiSnapshot};
+use autobot_protocol::rpc::{
+    DiffRequest, FindRequest, FindResult, InspectRequest, StopResult, UiStatus, ViewRequest,
+    ViewResult, WindowsResult,
+};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::str::FromStr;
+use uuid::Uuid;
+
+#[derive(Debug, Parser)]
+#[command(name = "ui", about = "AutoBot v2 CLI, MCP server, and Chrome Native Messaging host")]
+struct Cli {
+    /// Override daemon Unix socket path
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+
+    /// Output raw JSON
+    #[arg(long, global = true, default_value_t = false)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Check daemon health, sequence, accessibility status, and connected providers
+    Status,
+    /// List observable windows and browser surfaces
+    Windows,
+    /// Inspect a surface with compact semantic projection
+    Inspect {
+        #[arg(long)]
+        surface: Option<String>,
+        #[arg(long, default_value_t = false)]
+        active: bool,
+        #[arg(long, default_value_t = 4)]
+        depth: usize,
+        #[arg(long, default_value_t = false)]
+        interactive_only: bool,
+        #[arg(long, default_value_t = false)]
+        include_geometry: bool,
+    },
+    /// Find UI controls matching semantic attributes
+    Find {
+        #[arg(long)]
+        surface: Option<String>,
+        #[arg(long)]
+        within: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = false)]
+        fuzzy: bool,
+        #[arg(long, default_value_t = false)]
+        visible_only: bool,
+        #[arg(long, default_value_t = false)]
+        enabled_only: bool,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Execute a checked Action Attempt against a NodeRef (`n_1@g1.e1`)
+    Act {
+        /// Target NodeRef token (e.g. n_4@g1.e1)
+        node_ref: String,
+        /// Action: activate | focus | set_checked | set_value | select_option | type_text | scroll_into_view
+        #[arg(long)]
+        action: String,
+        /// Value argument for set_value / select_option / type_text / set_checked (true|false)
+        #[arg(long)]
+        value: Option<String>,
+        /// Mark value/text as sensitive so it is redacted from logs and history
+        #[arg(long, default_value_t = false)]
+        sensitive: bool,
+        /// Simple postcondition: `checked=true`, `value=foo`, or `text:Changes persisted`
+        #[arg(long)]
+        expect: Option<String>,
+        /// Optional stability window in ms to detect optimistic UI reverts (elevates to E2)
+        #[arg(long)]
+        stable_ms: Option<u64>,
+        /// Timeout in ms
+        #[arg(long, default_value_t = 5000)]
+        timeout: u64,
+        /// Optional explicit UUID for at-most-once idempotency testing
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Event-driven wait for a node or text condition
+    Wait {
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long, default_value_t = 5000)]
+        timeout: u64,
+    },
+    /// Fetch incremental UI diff since a sequence number
+    Diff {
+        #[arg(long)]
+        since: u64,
+    },
+    /// Fetch recent action attempt history
+    History {
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+    },
+    /// Emergency stop: halt all dispatches and cancel active waits
+    Stop,
+    /// Clear emergency stop state
+    Resume,
+    /// Capture on-demand visual evidence PNG (optionally annotated)
+    View {
+        #[arg(long)]
+        surface: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long, default_value_t = false)]
+        annotate: bool,
+    },
+    /// Run stdio JSON-RPC 2.0 MCP server adapter
+    Mcp,
+    /// Run Chrome Native Messaging stdio bridge
+    NativeHost {
+        /// Optional exact Chrome extension origin allowlist (e.g. chrome-extension://<id>/)
+        #[arg(long)]
+        allowed_origin: Option<String>,
+        /// Trailing arguments passed by Chrome (including caller extension origin)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        chrome_args: Vec<String>,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let socket = cli.socket.unwrap_or_else(client::default_socket_path);
+
+    let res = match cli.command {
+        Commands::Mcp => mcp::run_mcp_stdio(&socket),
+        Commands::NativeHost {
+            allowed_origin,
+            chrome_args,
+        } => native_host::run_native_host(&socket, allowed_origin.as_deref(), &chrome_args),
+        cmd => run_cli_command(&socket, cli.json, cmd),
+    };
+
+    if let Err(e) = res {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run_cli_command(socket: &PathBuf, as_json: bool, cmd: Commands) -> Result<(), String> {
+    match cmd {
+        Commands::Status => {
+            let val = client::call_rpc(socket, "ui.status", serde_json::json!({}))?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let s: UiStatus = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                print!("{}", format::format_status(&s));
+            }
+        }
+        Commands::Windows => {
+            let val = client::call_rpc(socket, "ui.windows", serde_json::json!({}))?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let w: WindowsResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                print!("{}", format::format_windows(&w));
+            }
+        }
+        Commands::Inspect {
+            surface,
+            active,
+            depth,
+            interactive_only,
+            include_geometry,
+        } => {
+            let req = InspectRequest {
+                surface_id: surface,
+                active,
+                depth,
+                include_geometry,
+                interactive_only,
+            };
+            let val = client::call_rpc(socket, "ui.inspect", serde_json::to_value(req).unwrap())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let snap: UiSnapshot = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                print!("{}", format::format_snapshot(&snap));
+            }
+        }
+        Commands::Find {
+            surface,
+            within,
+            role,
+            name,
+            fuzzy,
+            visible_only,
+            enabled_only,
+            limit,
+        } => {
+            let req = FindRequest {
+                locator: SemanticLocator {
+                    surface_id: surface,
+                    within,
+                    role: role.as_deref().map(UiRole::from_loose_str),
+                    name,
+                    exact_name: !fuzzy,
+                    require_visible: visible_only,
+                    require_enabled: enabled_only,
+                    max_results: limit,
+                },
+                near_ref: None,
+                spatial_relation: None,
+            };
+            let val = client::call_rpc(socket, "ui.find", serde_json::to_value(req).unwrap())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let res: FindResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                print!("{}", format::format_find(&res));
+            }
+        }
+        Commands::Act {
+            node_ref,
+            action,
+            value,
+            sensitive,
+            expect,
+            stable_ms,
+            timeout,
+            request_id,
+        } => {
+            let nr = NodeRef::from_str(&node_ref)?;
+            let ui_action = match action.as_str() {
+                "activate" => UiAction::Activate,
+                "focus" => UiAction::Focus,
+                "scroll_into_view" => UiAction::ScrollIntoView,
+                "set_checked" => {
+                    let b = value
+                        .as_deref()
+                        .ok_or("--value true|false required for set_checked")?
+                        .parse::<bool>()
+                        .map_err(|_| "--value must be true or false")?;
+                    UiAction::SetChecked { checked: b }
+                }
+                "set_value" => UiAction::SetValue {
+                    value: value.ok_or("--value required for set_value")?,
+                    sensitive,
+                },
+                "select_option" => UiAction::SelectOption {
+                    value: value.ok_or("--value required for select_option")?,
+                },
+                "type_text" => UiAction::TypeText {
+                    text: value.ok_or("--value required for type_text")?,
+                    sensitive,
+                },
+                other => return Err(format!("Unsupported action '{other}'")),
+            };
+
+            let mut postconditions = Vec::new();
+            if let Some(exp) = expect {
+                let base = parse_expect_expr(&exp)?;
+                if let Some(ms) = stable_ms {
+                    postconditions.push(Postcondition::StableFor {
+                        inner: Box::new(base),
+                        stable_ms: ms,
+                    });
+                } else {
+                    postconditions.push(base);
+                }
+            }
+
+            let req_uuid = match request_id {
+                Some(s) => Uuid::parse_str(&s).map_err(|e| e.to_string())?,
+                None => Uuid::new_v4(),
+            };
+
+            let req = ActionRequest {
+                request_id: req_uuid,
+                based_on_sequence: None,
+                target: ActionTarget::Ref(nr),
+                action: ui_action,
+                preconditions: vec![],
+                postconditions,
+                timeout_ms: timeout,
+                prefer_physical: false,
+                approval: None,
+            };
+
+            let val = client::call_rpc(socket, "ui.act", serde_json::to_value(req).unwrap())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let res: ActionResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                print!("{}", format::format_action_result(&res));
+            }
+        }
+        Commands::Wait {
+            role,
+            name,
+            text,
+            timeout,
+        } => {
+            let condition = if let Some(substr) = text {
+                Postcondition::TextContains {
+                    locator: SemanticLocator {
+                        role: role.as_deref().map(UiRole::from_loose_str),
+                        name,
+                        exact_name: false,
+                        max_results: 20,
+                        ..Default::default()
+                    },
+                    substring: substr,
+                }
+            } else {
+                Postcondition::NodeExists {
+                    locator: SemanticLocator {
+                        role: role.as_deref().map(UiRole::from_loose_str),
+                        name,
+                        exact_name: true,
+                        max_results: 10,
+                        ..Default::default()
+                    },
+                }
+            };
+            let req = WaitRequest {
+                condition,
+                timeout_ms: timeout,
+            };
+            let val = client::call_rpc(socket, "ui.wait", serde_json::to_value(req).unwrap())?;
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+        }
+        Commands::Diff { since } => {
+            let req = DiffRequest {
+                from_sequence: since,
+            };
+            let val = client::call_rpc(socket, "ui.diff", serde_json::to_value(req).unwrap())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let d: UiDiff = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                print!("{}", format::format_diff(&d));
+            }
+        }
+        Commands::History { limit } => {
+            let val = client::call_rpc(socket, "ui.history", serde_json::json!({ "limit": limit }))?;
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+        }
+        Commands::Stop => {
+            let val = client::call_rpc(socket, "ui.stop", serde_json::json!({}))?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let s: StopResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                println!(
+                    "EMERGENCY STOP ACTIVE (seq={}, cancelled_waits={})",
+                    s.sequence, s.cancelled_waits
+                );
+            }
+        }
+        Commands::Resume => {
+            let val = client::call_rpc(socket, "ui.resume", serde_json::json!({}))?;
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+        }
+        Commands::View {
+            surface,
+            region,
+            annotate,
+        } => {
+            let region_ref = match region {
+                Some(r) => Some(NodeRef::from_str(&r)?),
+                None => None,
+            };
+            let req = ViewRequest {
+                surface_id: surface,
+                region_ref,
+                annotate,
+            };
+            let val = client::call_rpc(socket, "ui.view", serde_json::to_value(req).unwrap())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let vr: ViewResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                println!(
+                    "VIEW: {} ({}x{}, annotated={}) -> {}",
+                    vr.visual.frame_id,
+                    vr.visual.width,
+                    vr.visual.height,
+                    vr.visual.annotated,
+                    vr.visual.path
+                );
+            }
+        }
+        Commands::Mcp | Commands::NativeHost { .. } => unreachable!(),
+    }
+    Ok(())
+}
+
+fn parse_expect_expr(expr: &str) -> Result<Postcondition, String> {
+    if let Some(substr) = expr.strip_prefix("text:") {
+        return Ok(Postcondition::TextContains {
+            locator: SemanticLocator {
+                exact_name: false,
+                max_results: 50,
+                ..Default::default()
+            },
+            substring: substr.to_string(),
+        });
+    }
+    if let Some((k, v)) = expr.split_once('=') {
+        let val = match v {
+            "true" => serde_json::json!(true),
+            "false" => serde_json::json!(false),
+            other => serde_json::json!(other),
+        };
+        return Ok(Postcondition::PropertyEquals {
+            target: None,
+            property: k.trim().to_string(),
+            value: val,
+        });
+    }
+    Err(format!(
+        "Could not parse --expect '{expr}': use `prop=val` (e.g. checked=true) or `text:<substring>`"
+    ))
+}
