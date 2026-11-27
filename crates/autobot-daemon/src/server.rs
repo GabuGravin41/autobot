@@ -1,13 +1,15 @@
 use crate::executor::ActionEngine;
 use crate::ledger::EvidenceLedger;
 use crate::providers::atspi::{check_global_accessibility_readonly, AtSpiProvider};
-use crate::providers::chrome::ChromeBridge;
+use crate::providers::chrome::{ChromeBridge, ChromeOutboundMessage};
 use crate::providers::x11::{parse_window_surface_id, X11Provider};
 use autobot_protocol::action::{ActionRequest, WaitRequest};
 use autobot_protocol::ir::{ProviderKind, VisualRef};
 use autobot_protocol::rpc::{
-    decode_rpc_request, encode_rpc_line, DiffRequest, ErrorCode, FindRequest, InspectRequest,
-    RpcRequest, RpcResponse, UiStatus, ViewRequest, ViewResult, WindowsResult, MAX_RPC_LINE_BYTES,
+    decode_rpc_request, encode_rpc_line, DiffRequest, ErrorCode, FindRequest, HotkeyRequest,
+    InputOpResult, InspectRequest, NavigateRequest, PasteRequest, ReadPageRequest, ReadPageResult,
+    RpcRequest, RpcResponse, TabOpResult, TabOpenRequest, TabSwitchRequest, UiStatus, ViewRequest,
+    ViewResult, WindowsResult, MAX_RPC_LINE_BYTES,
 };
 use autobot_protocol::PROTOCOL_VERSION;
 use std::os::unix::fs::PermissionsExt;
@@ -237,6 +239,199 @@ impl DaemonState {
                         "Failed to capture visual view",
                         Some(e),
                     ),
+                }
+            }
+            "ui.tab_open" => {
+                let params: TabOpenRequest = match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid TabOpenRequest", Some(e.to_string())),
+                };
+                let rid = Uuid::new_v4().to_string();
+                let rep = self
+                    .chrome
+                    .send_control(
+                        ChromeOutboundMessage::TabOpen {
+                            request_id: rid.clone(),
+                            url: params.url,
+                        },
+                        rid,
+                        8000,
+                    )
+                    .await;
+                RpcResponse::ok(
+                    req.id,
+                    serde_json::to_value(TabOpResult {
+                        ok: rep.ok,
+                        surface_id: rep.surface_id,
+                        detail: rep.detail,
+                    })
+                    .unwrap(),
+                )
+            }
+            "ui.tab_switch" => {
+                let params: TabSwitchRequest = match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid TabSwitchRequest", Some(e.to_string())),
+                };
+                let rid = Uuid::new_v4().to_string();
+                let rep = self
+                    .chrome
+                    .send_control(
+                        ChromeOutboundMessage::TabSwitch {
+                            request_id: rid.clone(),
+                            surface_id: params.surface_id,
+                        },
+                        rid,
+                        5000,
+                    )
+                    .await;
+                RpcResponse::ok(
+                    req.id,
+                    serde_json::to_value(TabOpResult {
+                        ok: rep.ok,
+                        surface_id: rep.surface_id,
+                        detail: rep.detail,
+                    })
+                    .unwrap(),
+                )
+            }
+            "ui.navigate" => {
+                let params: NavigateRequest = match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid NavigateRequest", Some(e.to_string())),
+                };
+                let rid = Uuid::new_v4().to_string();
+                let rep = self
+                    .chrome
+                    .send_control(
+                        ChromeOutboundMessage::TabNavigate {
+                            request_id: rid.clone(),
+                            surface_id: params.surface_id,
+                            url: params.url,
+                        },
+                        rid,
+                        8000,
+                    )
+                    .await;
+                RpcResponse::ok(
+                    req.id,
+                    serde_json::to_value(TabOpResult {
+                        ok: rep.ok,
+                        surface_id: rep.surface_id,
+                        detail: rep.detail,
+                    })
+                    .unwrap(),
+                )
+            }
+            "ui.read" => {
+                let params: ReadPageRequest = match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid ReadPageRequest", Some(e.to_string())),
+                };
+                let rid = Uuid::new_v4().to_string();
+                let rep = self
+                    .chrome
+                    .send_control(
+                        ChromeOutboundMessage::ReadPage {
+                            request_id: rid.clone(),
+                            surface_id: params.surface_id.clone(),
+                            max_chars: params.max_chars,
+                        },
+                        rid,
+                        8000,
+                    )
+                    .await;
+                if !rep.ok {
+                    return RpcResponse::err(
+                        req.id,
+                        ErrorCode::ProviderUnavailable,
+                        "Failed to read page text",
+                        Some(rep.detail),
+                    );
+                }
+                let data = rep.data.unwrap_or_default();
+                let res = ReadPageResult {
+                    surface_id: params.surface_id,
+                    title: data.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    url: data.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    text: data.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    total_chars: data.get("total_chars").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                    truncated: data.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false),
+                };
+                RpcResponse::ok(req.id, serde_json::to_value(res).unwrap())
+            }
+            "ui.hotkey" => {
+                if self.executor.is_stopped() {
+                    return RpcResponse::err(req.id, ErrorCode::EmergencyStopped, "Emergency stop active", None);
+                }
+                let params: HotkeyRequest = match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid HotkeyRequest", Some(e.to_string())),
+                };
+                let Some(ref x11) = self.x11 else {
+                    return RpcResponse::err(req.id, ErrorCode::ProviderUnavailable, "X11 provider unavailable", None);
+                };
+                let target_xid = params.window_id.as_deref().and_then(parse_window_surface_id);
+                if let Some(xid) = target_xid {
+                    let _ = x11.lock().unwrap().focus_window(xid);
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                }
+                let res = x11.lock().unwrap().send_hotkey(target_xid, &params.keys, params.repeat);
+                match res {
+                    Ok(detail) => RpcResponse::ok(req.id, serde_json::to_value(InputOpResult { ok: true, detail }).unwrap()),
+                    Err(e) => RpcResponse::err(req.id, ErrorCode::FocusUnverified, e, None),
+                }
+            }
+            "ui.paste" => {
+                if self.executor.is_stopped() {
+                    return RpcResponse::err(req.id, ErrorCode::EmergencyStopped, "Emergency stop active", None);
+                }
+                let params: PasteRequest = match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid PasteRequest", Some(e.to_string())),
+                };
+                let Some(ref x11) = self.x11 else {
+                    return RpcResponse::err(req.id, ErrorCode::ProviderUnavailable, "X11 provider unavailable", None);
+                };
+                // 1. Set X11 CLIPBOARD safely via xsel
+                let mut child = match std::process::Command::new("xsel")
+                    .args(["--clipboard", "--input"])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return RpcResponse::err(req.id, ErrorCode::InternalError, "xsel clipboard helper unavailable", Some(e.to_string()));
+                    }
+                };
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(params.text.as_bytes());
+                }
+                let _ = child.wait();
+
+                // 2. Focus requested top-level window & verify focus before XTEST
+                let target_xid = params.window_id.as_deref().and_then(parse_window_surface_id);
+                if let Some(xid) = target_xid {
+                    let _ = x11.lock().unwrap().focus_window(xid);
+                    tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+                }
+                for pre in &params.pre_keys {
+                    if let Err(e) = x11.lock().unwrap().send_hotkey(target_xid, pre, 1) {
+                        return RpcResponse::err(req.id, ErrorCode::FocusUnverified, e, None);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                }
+                match x11.lock().unwrap().send_hotkey(target_xid, "ctrl+v", 1) {
+                    Ok(detail) => RpcResponse::ok(
+                        req.id,
+                        serde_json::to_value(InputOpResult {
+                            ok: true,
+                            detail: format!("Clipboard set ({} bytes) + {detail}", params.text.len()),
+                        })
+                        .unwrap(),
+                    ),
+                    Err(e) => RpcResponse::err(req.id, ErrorCode::FocusUnverified, e, None),
                 }
             }
             other => RpcResponse::err(

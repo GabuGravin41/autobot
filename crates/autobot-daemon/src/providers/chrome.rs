@@ -76,6 +76,19 @@ pub enum ChromeInboundMessage {
         #[serde(default)]
         detail: Option<String>,
     },
+    ControlResponse {
+        request_id: String,
+        ok: bool,
+        #[serde(default)]
+        surface_id: Option<String>,
+        #[serde(default)]
+        detail: Option<String>,
+        #[serde(default)]
+        data: Option<serde_json::Value>,
+    },
+    TabClosed {
+        surface_id: String,
+    },
     Ping,
 }
 
@@ -94,10 +107,36 @@ pub enum ChromeOutboundMessage {
         epoch: u64,
         action: UiAction,
     },
+    TabOpen {
+        request_id: String,
+        url: String,
+    },
+    TabSwitch {
+        request_id: String,
+        surface_id: String,
+    },
+    TabNavigate {
+        request_id: String,
+        surface_id: String,
+        url: String,
+    },
+    ReadPage {
+        request_id: String,
+        surface_id: String,
+        max_chars: usize,
+    },
     RequestSnapshot {
         surface_id: Option<String>,
     },
     Pong,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChromeControlReply {
+    pub ok: bool,
+    pub surface_id: Option<String>,
+    pub detail: String,
+    pub data: Option<serde_json::Value>,
 }
 
 pub struct ChromeBridge {
@@ -105,6 +144,7 @@ pub struct ChromeBridge {
     /// Active outbound sender to the connected Chrome bridge (WS or Native Messaging).
     outbound: Mutex<Option<mpsc::UnboundedSender<String>>>,
     pending_actions: Mutex<HashMap<String, oneshot::Sender<DispatchOutcome>>>,
+    pending_controls: Mutex<HashMap<String, oneshot::Sender<ChromeControlReply>>>,
     ws_port: Mutex<Option<u16>>,
 }
 
@@ -114,6 +154,7 @@ impl ChromeBridge {
             ledger,
             outbound: Mutex::new(None),
             pending_actions: Mutex::new(HashMap::new()),
+            pending_controls: Mutex::new(HashMap::new()),
             ws_port: Mutex::new(None),
         })
     }
@@ -206,6 +247,15 @@ impl ChromeBridge {
         for (_, waiter) in pending.drain() {
             let _ = waiter.send(DispatchOutcome::OutcomeUnknown {
                 reason: format!("Chrome bridge disconnected mid-action: {reason}"),
+            });
+        }
+        let mut pending_ctrl = self.pending_controls.lock().await;
+        for (_, waiter) in pending_ctrl.drain() {
+            let _ = waiter.send(ChromeControlReply {
+                ok: false,
+                surface_id: None,
+                detail: format!("Chrome bridge disconnected: {reason}"),
+                data: None,
             });
         }
         self.ledger.set_provider_health(
@@ -365,6 +415,82 @@ impl ChromeBridge {
                 };
                 if let Some(waiter) = self.pending_actions.lock().await.remove(&request_id) {
                     let _ = waiter.send(outcome);
+                }
+            }
+            ChromeInboundMessage::ControlResponse {
+                request_id,
+                ok,
+                surface_id,
+                detail,
+                data,
+            } => {
+                if let Some(waiter) = self.pending_controls.lock().await.remove(&request_id) {
+                    let _ = waiter.send(ChromeControlReply {
+                        ok,
+                        surface_id,
+                        detail: detail.unwrap_or_default(),
+                        data,
+                    });
+                }
+            }
+            ChromeInboundMessage::TabClosed { surface_id } => {
+                self.ledger.remove_surface(&surface_id);
+            }
+        }
+    }
+
+    pub async fn send_control(
+        &self,
+        cmd: ChromeOutboundMessage,
+        request_id: String,
+        timeout_ms: u64,
+    ) -> ChromeControlReply {
+        let tx = match self.outbound.lock().await.clone() {
+            Some(tx) => tx,
+            None => {
+                return ChromeControlReply {
+                    ok: false,
+                    surface_id: None,
+                    detail: "Chrome provider not connected".to_string(),
+                    data: None,
+                };
+            }
+        };
+        let (res_tx, res_rx) = oneshot::channel();
+        self.pending_controls
+            .lock()
+            .await
+            .insert(request_id.clone(), res_tx);
+        let serialized = match serde_json::to_string(&cmd) {
+            Ok(s) => s,
+            Err(e) => {
+                self.pending_controls.lock().await.remove(&request_id);
+                return ChromeControlReply {
+                    ok: false,
+                    surface_id: None,
+                    detail: format!("Serialize error: {e}"),
+                    data: None,
+                };
+            }
+        };
+        if tx.send(serialized).is_err() {
+            self.pending_controls.lock().await.remove(&request_id);
+            return ChromeControlReply {
+                ok: false,
+                surface_id: None,
+                detail: "Chrome bridge channel closed".to_string(),
+                data: None,
+            };
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), res_rx).await {
+            Ok(Ok(reply)) => reply,
+            _ => {
+                self.pending_controls.lock().await.remove(&request_id);
+                ChromeControlReply {
+                    ok: false,
+                    surface_id: None,
+                    detail: "Timed out waiting for Chrome control response".to_string(),
+                    data: None,
                 }
             }
         }

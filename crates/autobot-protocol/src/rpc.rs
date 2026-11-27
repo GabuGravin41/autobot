@@ -250,3 +250,77 @@ pub struct WindowsResult {
     pub sequence: u64,
     pub windows: Vec<UiSurface>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabOpenRequest {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabSwitchRequest {
+    pub surface_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigateRequest {
+    pub surface_id: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabOpResult {
+    pub ok: bool,
+    pub surface_id: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadPageRequest {
+    pub surface_id: String,
+    #[serde(default = "default_read_chars")]
+    pub max_chars: usize,
+}
+
+fn default_read_chars() -> usize {
+    12000
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadPageResult {
+    pub surface_id: String,
+    pub title: String,
+    pub url: String,
+    pub text: String,
+    pub total_chars: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    /// Key combo like "ctrl+v", "ctrl+a", "ctrl+end", "Return", "Escape"
+    pub keys: String,
+    #[serde(default = "default_one")]
+    pub repeat: u32,
+}
+
+fn default_one() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasteRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    pub text: String,
+    /// Optional keys to press BEFORE pasting (e.g., ["ctrl+end", "Return", "Return"])
+    #[serde(default)]
+    pub pre_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputOpResult {
+    pub ok: bool,
+    pub detail: String,
+}

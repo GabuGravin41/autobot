@@ -91,6 +91,98 @@ async function handleDaemonMessage(msg) {
     return;
   }
 
+  if (msg.type === 'tab_open') {
+    try {
+      const tab = await chrome.tabs.create({ url: msg.url, active: true });
+      if (tab.windowId != null) {
+        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      }
+      sendToDaemon({
+        type: 'control_response',
+        request_id: msg.request_id,
+        ok: true,
+        surface_id: `tab_${tab.id}`,
+        detail: `Opened tab_${tab.id} at ${msg.url}`,
+      });
+    } catch (e) {
+      sendToDaemon({
+        type: 'control_response',
+        request_id: msg.request_id,
+        ok: false,
+        detail: String(e),
+      });
+    }
+    return;
+  }
+
+  if (msg.type === 'tab_switch') {
+    const tabId = parseTabId(msg.surface_id);
+    if (tabId == null) {
+      sendToDaemon({ type: 'control_response', request_id: msg.request_id, ok: false, detail: `Invalid surface_id '${msg.surface_id}'` });
+      return;
+    }
+    try {
+      const tab = await chrome.tabs.update(tabId, { active: true });
+      if (tab.windowId != null) {
+        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      }
+      chrome.tabs.sendMessage(tabId, { type: 'request_snapshot', tabId }, { frameId: 0 }).catch(() => {});
+      sendToDaemon({
+        type: 'control_response',
+        request_id: msg.request_id,
+        ok: true,
+        surface_id: `tab_${tabId}`,
+        detail: `Activated tab_${tabId}`,
+      });
+    } catch (e) {
+      sendToDaemon({ type: 'control_response', request_id: msg.request_id, ok: false, detail: String(e) });
+    }
+    return;
+  }
+
+  if (msg.type === 'tab_navigate') {
+    const tabId = parseTabId(msg.surface_id);
+    if (tabId == null) {
+      sendToDaemon({ type: 'control_response', request_id: msg.request_id, ok: false, detail: `Invalid surface_id '${msg.surface_id}'` });
+      return;
+    }
+    try {
+      await chrome.tabs.update(tabId, { url: msg.url, active: true });
+      sendToDaemon({
+        type: 'control_response',
+        request_id: msg.request_id,
+        ok: true,
+        surface_id: `tab_${tabId}`,
+        detail: `Navigating tab_${tabId} to ${msg.url}`,
+      });
+    } catch (e) {
+      sendToDaemon({ type: 'control_response', request_id: msg.request_id, ok: false, detail: String(e) });
+    }
+    return;
+  }
+
+  if (msg.type === 'read_page') {
+    const tabId = parseTabId(msg.surface_id);
+    if (tabId == null) {
+      sendToDaemon({ type: 'control_response', request_id: msg.request_id, ok: false, detail: `Invalid surface_id '${msg.surface_id}'` });
+      return;
+    }
+    try {
+      const data = await chrome.tabs.sendMessage(tabId, { type: 'read_page', max_chars: msg.max_chars || 12000 }, { frameId: 0 });
+      sendToDaemon({
+        type: 'control_response',
+        request_id: msg.request_id,
+        ok: true,
+        surface_id: `tab_${tabId}`,
+        detail: 'ok',
+        data,
+      });
+    } catch (e) {
+      sendToDaemon({ type: 'control_response', request_id: msg.request_id, ok: false, detail: `Content script read failed: ${String(e)}` });
+    }
+    return;
+  }
+
   if (msg.type === 'action_command') {
     const tabId = parseTabId(msg.surface_id);
     if (tabId == null) {
@@ -145,6 +237,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === 'complete' && tab.url && /^https?:\/\//.test(tab.url)) {
     chrome.tabs.sendMessage(tabId, { type: 'request_snapshot', tabId }, { frameId: 0 }).catch(() => {});
   }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  sendToDaemon({ type: 'tab_closed', surface_id: `tab_${tabId}` });
 });
 
 chrome.runtime.onStartup.addListener(() => connectNative());

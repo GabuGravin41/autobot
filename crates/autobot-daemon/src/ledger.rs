@@ -646,6 +646,45 @@ impl EvidenceLedger {
         let _ = self.seq_tx.send(seq);
     }
 
+    pub fn remove_surface(&self, surface_id: &str) {
+        let seq = {
+            let mut g = self.inner.write().unwrap();
+            let ns = g.started_at.elapsed().as_nanos() as u64;
+            if let Some(surf) = g.surfaces.remove(surface_id) {
+                let provider = surf.provider;
+                let old_ids: Vec<String> = g
+                    .nodes
+                    .values()
+                    .filter(|n| n.surface_id == surface_id)
+                    .map(|n| n.r#ref.id.clone())
+                    .collect();
+                for id in old_ids {
+                    if let Some(n) = g.nodes.remove(&id) {
+                        g.source_index.remove(&(
+                            provider,
+                            surface_id.to_string(),
+                            n.evidence.source_object_id,
+                        ));
+                        if let Some(h) = g.handles.get_mut(&id) {
+                            h.invalidated = true;
+                        }
+                    }
+                }
+                Self::push_event_locked(
+                    &mut g,
+                    UiEventKind::SurfaceRemoved,
+                    provider,
+                    None,
+                    Some(surface_id.to_string()),
+                    BTreeMap::new(),
+                    ns,
+                );
+            }
+            g.sequence
+        };
+        let _ = self.seq_tx.send(seq);
+    }
+
     pub fn validate_handle(
         &self,
         node_ref: &NodeRef,

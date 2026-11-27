@@ -11,6 +11,7 @@
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*",
+    "https://*.wikipedia.org/*",
     "https://github.com/*",
     "https://www.kaggle.com/*",
     "https://www.overleaf.com/*",
@@ -25,6 +26,7 @@
       "matches": [
         "http://127.0.0.1/*",
         "http://localhost/*",
+        "https://*.wikipedia.org/*",
         "https://github.com/*",
         "https://www.kaggle.com/*",
         "https://www.overleaf.com/*",

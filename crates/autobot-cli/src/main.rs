@@ -7,8 +7,9 @@ use autobot_protocol::action::{ActionRequest, ActionResult, ActionTarget, Postco
 use autobot_protocol::diff::UiDiff;
 use autobot_protocol::ir::{NodeRef, SemanticLocator, UiRole, UiSnapshot};
 use autobot_protocol::rpc::{
-    DiffRequest, FindRequest, FindResult, InspectRequest, StopResult, UiStatus, ViewRequest,
-    ViewResult, WindowsResult,
+    DiffRequest, FindRequest, FindResult, HotkeyRequest, InputOpResult, InspectRequest,
+    NavigateRequest, PasteRequest, ReadPageRequest, ReadPageResult, StopResult, TabOpResult,
+    TabOpenRequest, TabSwitchRequest, UiStatus, ViewRequest, ViewResult, WindowsResult,
 };
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -135,6 +136,45 @@ enum Commands {
         region: Option<String>,
         #[arg(long, default_value_t = false)]
         annotate: bool,
+    },
+    /// Open a new browser tab at a URL
+    TabOpen {
+        url: String,
+    },
+    /// Switch active Chrome tab & focus its browser window
+    TabSwitch {
+        surface_id: String,
+    },
+    /// Navigate an existing browser tab to a URL
+    Navigate {
+        surface_id: String,
+        url: String,
+    },
+    /// Pull clean readable article/page text from a browser tab
+    Read {
+        surface_id: String,
+        #[arg(long, default_value_t = 12000)]
+        max_chars: usize,
+    },
+    /// Send a focus-checked physical X11 hotkey (e.g. ctrl+v, ctrl+a, ctrl+end, Return)
+    Hotkey {
+        keys: String,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+    },
+    /// Set clipboard and paste text into a focused X11 window (for canvas/CodeMirror editors like Google Docs & Overleaf)
+    Paste {
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Optional pre-keys before Ctrl+V (comma-separated, e.g. "ctrl+end,Return,Return")
+        #[arg(long)]
+        pre_keys: Option<String>,
     },
     /// Run stdio JSON-RPC 2.0 MCP server adapter
     Mcp,
@@ -438,6 +478,79 @@ fn run_cli_command(
                     vr.visual.annotated,
                     vr.visual.path
                 );
+            }
+        }
+        Commands::TabOpen { url } => {
+            let req = TabOpenRequest { url };
+            let val = client::call_rpc(socket, "ui.tab_open", serde_json::to_value(req).unwrap())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let r: TabOpResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                println!("TAB_OPEN: ok={} surface={:?} ({})", r.ok, r.surface_id, r.detail);
+                if !r.ok { return Ok(4); }
+            }
+        }
+        Commands::TabSwitch { surface_id } => {
+            let req = TabSwitchRequest { surface_id };
+            let val = client::call_rpc(socket, "ui.tab_switch", serde_json::to_value(req).unwrap())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let r: TabOpResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                println!("TAB_SWITCH: ok={} surface={:?} ({})", r.ok, r.surface_id, r.detail);
+                if !r.ok { return Ok(4); }
+            }
+        }
+        Commands::Navigate { surface_id, url } => {
+            let req = NavigateRequest { surface_id, url };
+            let val = client::call_rpc(socket, "ui.navigate", serde_json::to_value(req).unwrap())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let r: TabOpResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                println!("NAVIGATE: ok={} surface={:?} ({})", r.ok, r.surface_id, r.detail);
+                if !r.ok { return Ok(4); }
+            }
+        }
+        Commands::Read { surface_id, max_chars } => {
+            let req = ReadPageRequest { surface_id, max_chars };
+            let val = client::call_rpc(socket, "ui.read", serde_json::to_value(req).unwrap())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let r: ReadPageResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                println!("TITLE: {}\nURL: {}\nCHARS: {} (truncated={})\n---\n{}", r.title, r.url, r.total_chars, r.truncated, r.text);
+            }
+        }
+        Commands::Hotkey { keys, window, repeat } => {
+            let req = HotkeyRequest { window_id: window, keys, repeat };
+            let val = client::call_rpc(socket, "ui.hotkey", serde_json::to_value(req).unwrap())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let r: InputOpResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                println!("HOTKEY: ok={} ({})", r.ok, r.detail);
+            }
+        }
+        Commands::Paste { window, text, file, pre_keys } => {
+            let body = if let Some(p) = file {
+                std::fs::read_to_string(&p).map_err(|e| format!("Failed reading {}: {e}", p.display()))?
+            } else if let Some(t) = text {
+                t
+            } else {
+                return Err("Provide either --text or --file for `ui paste`".to_string());
+            };
+            let pre: Vec<String> = pre_keys
+                .map(|s| s.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect())
+                .unwrap_or_default();
+            let req = PasteRequest { window_id: window, text: body, pre_keys: pre };
+            let val = client::call_rpc(socket, "ui.paste", serde_json::to_value(req).unwrap())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let r: InputOpResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                println!("PASTE: ok={} ({})", r.ok, r.detail);
             }
         }
         Commands::Mcp | Commands::NativeHost { .. } => unreachable!(),

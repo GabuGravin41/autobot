@@ -7,7 +7,7 @@ use std::io::BufWriter;
 use std::path::Path;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ConnectionExt, ImageFormat, InputFocus, Window,
+    Atom, AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, ImageFormat, InputFocus, Window,
 };
 use x11rb::protocol::xtest::ConnectionExt as XTestExt;
 use x11rb::rust_connection::RustConnection;
@@ -336,11 +336,154 @@ impl X11Provider {
     }
 
     pub fn focus_window(&self, xid: Window) -> Result<(), String> {
+        // Send EWMH _NET_ACTIVE_WINDOW client message so Cinnamon raises & focuses the window cleanly
+        let ev = ClientMessageEvent::new(
+            32,
+            xid,
+            self.atom_active_window,
+            [1u32, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
         self.conn
-            .set_input_focus(InputFocus::PARENT, xid, x11rb::CURRENT_TIME)
-            .map_err(|e| e.to_string())?;
+            .send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            )
+            .map_err(|e| format!("send _NET_ACTIVE_WINDOW failed: {e}"))?;
+        let _ = self
+            .conn
+            .set_input_focus(InputFocus::PARENT, xid, x11rb::CURRENT_TIME);
         let _ = self.conn.flush();
         Ok(())
+    }
+
+    /// Resolve an X11 keysym (e.g. 0xffe3 Control_L, 0x0076 'v', 0xff0d Return) to its current keycode.
+    fn keysym_to_keycode(&self, target_keysym: u32) -> Result<u8, String> {
+        let setup = self.conn.setup();
+        let min_kc = setup.min_keycode;
+        let max_kc = setup.max_keycode;
+        let count = max_kc.saturating_sub(min_kc) + 1;
+        let reply = self
+            .conn
+            .get_keyboard_mapping(min_kc, count)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?;
+        let per = reply.keysyms_per_keycode as usize;
+        if per == 0 {
+            return Err("keysyms_per_keycode is 0".to_string());
+        }
+        for kc_offset in 0..(count as usize) {
+            let base = kc_offset * per;
+            for col in 0..per.min(4) {
+                if reply.keysyms.get(base + col) == Some(&target_keysym) {
+                    return Ok(min_kc + kc_offset as u8);
+                }
+            }
+        }
+        Err(format!("No X11 keycode mapped for keysym 0x{target_keysym:x}"))
+    }
+
+    /// Execute a physical XTEST hotkey combo (e.g. "ctrl+v", "ctrl+a", "ctrl+end", "Return", "Escape")
+    /// after verifying optional target top-level window is active.
+    pub fn send_hotkey(&self, expected_window: Option<Window>, combo: &str, repeat: u32) -> Result<String, String> {
+        if !self.xtest_available {
+            return Err("XTEST extension unavailable".to_string());
+        }
+        if let Some(exp) = expected_window {
+            let (active, focused) = self.active_and_focused_windows();
+            if active != Some(exp) && focused != Some(exp) {
+                return Err(format!(
+                    "Focus safety rejected hotkey '{}': expected window 0x{:x}, active={:?}, focused={:?}",
+                    combo,
+                    exp,
+                    active.map(|w| format!("0x{w:x}")),
+                    focused.map(|w| format!("0x{w:x}"))
+                ));
+            }
+        }
+
+        let parts: Vec<String> = combo
+            .split('+')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Err("Empty hotkey string".to_string());
+        }
+
+        let mut mod_codes = Vec::new();
+        let mut main_code: Option<u8> = None;
+        for (idx, part) in parts.iter().enumerate() {
+            let is_last = idx + 1 == parts.len();
+            if !is_last {
+                let sym = match part.as_str() {
+                    "ctrl" | "control" => 0xffe3, // XK_Control_L
+                    "shift" => 0xffe1,            // XK_Shift_L
+                    "alt" => 0xffe9,              // XK_Alt_L
+                    "super" | "meta" => 0xffeb,   // XK_Super_L
+                    other => return Err(format!("Unsupported modifier '{other}'")),
+                };
+                mod_codes.push(self.keysym_to_keycode(sym)?);
+            } else {
+                let sym = named_keysym(part)
+                    .ok_or_else(|| format!("Unsupported key name '{part}' in combo '{combo}'"))?;
+                main_code = Some(self.keysym_to_keycode(sym)?);
+            }
+        }
+        let main_kc = main_code.ok_or("Missing main key")?;
+
+        // KeyPress = 2, KeyRelease = 3 in X11 protocol
+        for _ in 0..repeat.max(1) {
+            for &mc in &mod_codes {
+                self.conn
+                    .xtest_fake_input(2, mc, 0, self.root, 0, 0, 0)
+                    .map_err(|e| e.to_string())?;
+            }
+            self.conn
+                .xtest_fake_input(2, main_kc, 0, self.root, 0, 0, 0)
+                .map_err(|e| e.to_string())?;
+            self.conn
+                .xtest_fake_input(3, main_kc, 0, self.root, 0, 0, 0)
+                .map_err(|e| e.to_string())?;
+            for &mc in mod_codes.iter().rev() {
+                self.conn
+                    .xtest_fake_input(3, mc, 0, self.root, 0, 0, 0)
+                    .map_err(|e| e.to_string())?;
+            }
+            let _ = self.conn.flush();
+            if repeat > 1 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        Ok(format!("XTEST sent '{combo}' x{}", repeat.max(1)))
+    }
+}
+
+fn named_keysym(name: &str) -> Option<u32> {
+    if name.len() == 1 {
+        let ch = name.chars().next()?;
+        if ch.is_ascii_alphanumeric() {
+            return Some(ch.to_ascii_lowercase() as u32);
+        }
+    }
+    match name {
+        "return" | "enter" => Some(0xff0d),
+        "escape" | "esc" => Some(0xff1b),
+        "tab" => Some(0xff09),
+        "backspace" => Some(0xff08),
+        "delete" | "del" => Some(0xffff),
+        "space" => Some(0x0020),
+        "home" => Some(0xff50),
+        "end" => Some(0xff57),
+        "left" => Some(0xff51),
+        "up" => Some(0xff52),
+        "right" => Some(0xff53),
+        "down" => Some(0xff54),
+        "pageup" | "page_up" => Some(0xff55),
+        "pagedown" | "page_down" => Some(0xff56),
+        _ => None,
     }
 }
 

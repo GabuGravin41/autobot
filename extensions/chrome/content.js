@@ -659,6 +659,28 @@
         sendResponse({ ok: true });
         return;
       }
+      if (msg.type === 'read_page') {
+        const root =
+          document.querySelector('#mw-content-text .mw-parser-output') ||
+          document.querySelector('main') ||
+          document.querySelector('article') ||
+          document.body;
+        let raw = '';
+        if (root) {
+          const clone = root.cloneNode(true);
+          clone.querySelectorAll('script,style,noscript,.mw-editsection,.navbox,.reflist,table.infobox,sup.reference').forEach((n) => n.remove());
+          raw = (clone.textContent || '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+        }
+        const limit = Number(msg.max_chars || 12000);
+        sendResponse({
+          title: document.title || '',
+          url: location.href,
+          text: raw.slice(0, limit),
+          total_chars: raw.length,
+          truncated: raw.length > limit,
+        });
+        return;
+      }
       if (msg.type === 'action_command') {
         const res = executeCommand(msg);
         sendResponse(res);
