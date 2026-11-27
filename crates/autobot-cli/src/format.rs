@@ -1,7 +1,9 @@
 use autobot_protocol::action::ActionResult;
 use autobot_protocol::diff::UiDiff;
 use autobot_protocol::ir::{PropertyStatus, TriState, UiNode, UiSnapshot};
-use autobot_protocol::rpc::{FindResult, UiStatus, WindowsResult};
+use autobot_protocol::rpc::{
+    FindResult, InsertTextResult, MetricsSummary, UiStatus, WindowsResult,
+};
 use std::collections::BTreeMap;
 
 pub fn format_status(s: &UiStatus) -> String {
@@ -125,6 +127,60 @@ pub fn format_find(res: &FindResult) -> String {
     );
     for n in &res.matches {
         out.push_str(&format!("  {}\n", format_node_line(n)));
+    }
+    for hint in &res.repair_hints {
+        out.push_str(&format!("  HINT: {hint}\n"));
+    }
+    out
+}
+
+pub fn format_insert(res: &InsertTextResult) -> String {
+    let mut out = format!(
+        "INSERT: ok={} | strategy={} | verified={} ({}) | attempts={} | total={}ms (focus={}ms dispatch={}ms settle={}ms verify={}ms)\n",
+        res.ok,
+        res.strategy_used,
+        res.verified,
+        res.verification_method,
+        res.attempts,
+        res.timings.total_ms,
+        res.timings.focus_ms,
+        res.timings.dispatch_ms,
+        res.timings.settle_ms,
+        res.timings.verify_ms,
+    );
+    if let Some(pct) = res.pixel_diff_pct {
+        out.push_str(&format!("  CANVAS_DIFF: {pct:.2}% pixels changed\n"));
+    }
+    out.push_str(&format!("  DETAIL: {}\n", res.detail));
+    for hint in &res.repair_hints {
+        out.push_str(&format!("  HINT: {hint}\n"));
+    }
+    out
+}
+
+pub fn format_metrics(m: &MetricsSummary) -> String {
+    let mut out = format!(
+        "AUTOBOT TELEMETRY | calls={} | fallbacks={} | vision_captures={}\nLOG: {}\n",
+        m.total_calls, m.total_fallbacks, m.total_vision_captures, m.telemetry_path
+    );
+    if m.methods.is_empty() {
+        out.push_str("  (no calls recorded yet)\n");
+        return out;
+    }
+    out.push_str("  METHOD         CALLS  FAIL  FALLBK  AVG_MS  MAX_MS  DISP_MS  SETTLE_MS  VERIFY_MS\n");
+    for row in &m.methods {
+        out.push_str(&format!(
+            "  {:<14} {:>5}  {:>4}  {:>6}  {:>6.1}  {:>6}  {:>7.1}  {:>9.1}  {:>9.1}\n",
+            row.method,
+            row.calls,
+            row.failures,
+            row.fallbacks,
+            row.avg_total_ms,
+            row.max_total_ms,
+            row.avg_dispatch_ms,
+            row.avg_settle_ms,
+            row.avg_verify_ms
+        ));
     }
     out
 }

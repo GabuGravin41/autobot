@@ -7,9 +7,10 @@ use autobot_protocol::action::{ActionRequest, ActionResult, ActionTarget, Postco
 use autobot_protocol::diff::UiDiff;
 use autobot_protocol::ir::{NodeRef, SemanticLocator, UiRole, UiSnapshot};
 use autobot_protocol::rpc::{
-    DiffRequest, FindRequest, FindResult, HotkeyRequest, InputOpResult, InspectRequest,
-    NavigateRequest, PasteRequest, ReadPageRequest, ReadPageResult, StopResult, TabOpResult,
-    TabOpenRequest, TabSwitchRequest, UiStatus, ViewRequest, ViewResult, WindowsResult,
+    DiffRequest, FindRequest, FindResult, HotkeyRequest, InputOpResult, InsertTextRequest,
+    InsertTextResult, InspectRequest, MetricsSummary, NavigateRequest, PasteRequest,
+    ReadPageRequest, ReadPageResult, StopResult, TabOpResult, TabOpenRequest, TabSwitchRequest,
+    UiStatus, ViewRequest, ViewResult, WindowsResult,
 };
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -76,6 +77,9 @@ enum Commands {
         enabled_only: bool,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Force a full live-DOM search in the active/target browser tab bypassing the 350-node snapshot cap
+        #[arg(long, default_value_t = false)]
+        live: bool,
     },
     /// Execute a checked Action Attempt against a NodeRef (`n_1@g1.e1`)
     Act {
@@ -176,6 +180,31 @@ enum Commands {
         #[arg(long)]
         pre_keys: Option<String>,
     },
+    /// Tiered, self-verifying text insertion (DOM set_value -> Clipboard+Ctrl+V -> Focus-retry fallback with local canvas pixel-diff!)
+    Insert {
+        /// Optional target NodeRef (e.g. n_e28@g1.e1) to focus/inspect
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        surface: Option<String>,
+        #[arg(long)]
+        window: Option<String>,
+        /// Insertion mode: insert | append | replace
+        #[arg(long, default_value = "insert")]
+        mode: String,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Optional extra pre-keys (comma-separated, e.g. "Return,Return")
+        #[arg(long)]
+        pre_keys: Option<String>,
+        /// Skip local verification (DOM delta / canvas pixel-diff)
+        #[arg(long, default_value_t = false)]
+        no_verify: bool,
+    },
+    /// Show phase-level latency telemetry and fallback metrics recorded by autobotd
+    Metrics,
     /// Run stdio JSON-RPC 2.0 MCP server adapter
     Mcp,
     /// Run Chrome Native Messaging stdio bridge
@@ -275,6 +304,7 @@ fn run_cli_command(
             visible_only,
             enabled_only,
             limit,
+            live,
         } => {
             let req = FindRequest {
                 locator: SemanticLocator {
@@ -289,6 +319,7 @@ fn run_cli_command(
                 },
                 near_ref: None,
                 spatial_relation: None,
+                live_dom: live,
             };
             let val = client::call_rpc(socket, "ui.find", serde_json::to_value(req).unwrap())?;
             if as_json {
@@ -551,6 +582,69 @@ fn run_cli_command(
             } else {
                 let r: InputOpResult = serde_json::from_value(val).map_err(|e| e.to_string())?;
                 println!("PASTE: ok={} ({})", r.ok, r.detail);
+            }
+        }
+        Commands::Insert {
+            target,
+            surface,
+            window,
+            mode,
+            text,
+            file,
+            pre_keys,
+            no_verify,
+        } => {
+            let body = if let Some(p) = file {
+                std::fs::read_to_string(&p)
+                    .map_err(|e| format!("Failed reading {}: {e}", p.display()))?
+            } else if let Some(t) = text {
+                t
+            } else {
+                return Err("Provide either --text or --file for `ui insert`".to_string());
+            };
+            let target_ref = match target {
+                Some(t) => Some(NodeRef::from_str(&t)?),
+                None => None,
+            };
+            let pre: Vec<String> = pre_keys
+                .map(|s| {
+                    s.split(',')
+                        .map(|k| k.trim().to_string())
+                        .filter(|k| !k.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let req = InsertTextRequest {
+                surface_id: surface,
+                window_id: window,
+                target_ref,
+                text: body,
+                mode,
+                pre_keys: pre,
+                verify: !no_verify,
+            };
+            let val = client::call_rpc(socket, "ui.insert", serde_json::to_value(req).unwrap())?;
+            let r: InsertTextResult =
+                serde_json::from_value(val.clone()).map_err(|e| e.to_string())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                if strict_exit && !r.ok {
+                    return Ok(4);
+                }
+            } else {
+                print!("{}", format::format_insert(&r));
+                if !r.ok {
+                    return Ok(4);
+                }
+            }
+        }
+        Commands::Metrics => {
+            let val = client::call_rpc(socket, "ui.metrics", serde_json::json!({}))?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let m: MetricsSummary = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                print!("{}", format::format_metrics(&m));
             }
         }
         Commands::Mcp | Commands::NativeHost { .. } => unreachable!(),

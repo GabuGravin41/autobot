@@ -240,7 +240,39 @@
 
     const testId = el.getAttribute('data-testid');
     if (testId && testId.trim()) return testId.trim();
+
+    // Sibling-caption fallback for template/card buttons (e.g. Google Docs "Blank document" card
+    // where <div role="button"> wraps only a thumbnail and its label sits in an adjacent sibling)
+    if (role === 'button' || ((tag === 'div' || tag === 'span') && computeRole(el) === 'button')) {
+      const parent = el.parentElement;
+      if (parent && parent.children.length <= 5) {
+        const captions = [];
+        for (const sib of parent.children) {
+          if (sib === el) continue;
+          const sibRole = sib.getAttribute?.('role');
+          if (sibRole === 'button' || sib.tagName === 'BUTTON' || sib.tagName === 'A') continue;
+          const txt = (sib.textContent || '').replace(/\s+/g, ' ').trim();
+          if (txt && txt.length <= 64) {
+            captions.push(txt);
+          }
+        }
+        if (captions.length > 0) {
+          return captions.join(' - ').slice(0, 80);
+        }
+      }
+    }
+
     return null;
+  }
+
+  function isSearchOrHeaderControl(el, role, name) {
+    if (role === 'search' || role === 'searchbox') return true;
+    if (el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'search') return true;
+    const accessKey = (el.getAttribute('accesskey') || '').toLowerCase();
+    if (accessKey === 'f') return true;
+    if (el.closest?.('[role="search"], #p-search, header, [role="banner"]')) return true;
+    if (name && name.toLowerCase().includes('search')) return true;
+    return false;
   }
 
   function computeLandmark(el, frameLabel) {
@@ -293,6 +325,7 @@
     'checkbox',
     'radio',
     'textbox',
+    'searchbox',
     'password',
     'textarea',
     'combobox',
@@ -305,6 +338,15 @@
     'menuitem',
   ]);
 
+  // LRU set of source_ids pinned by `live_find` so they are ALWAYS included in snapshots
+  const pinnedSourceIds = [];
+  function pinSourceId(id) {
+    const idx = pinnedSourceIds.indexOf(id);
+    if (idx !== -1) pinnedSourceIds.splice(idx, 1);
+    pinnedSourceIds.push(id);
+    if (pinnedSourceIds.length > 60) pinnedSourceIds.shift();
+  }
+
   function collectFromRoot(root, frameId, frameLabel, activeEl, out) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
     let node = walker.nextNode();
@@ -316,10 +358,12 @@
         const visible = isElementVisible(el);
         const isModal = el.getAttribute('aria-modal') === 'true' || role === 'dialog';
         // Skip hidden dialogs/toasts unless visible
-        if (visible || role === 'checkbox' || role === 'textbox' || role === 'button' || role === 'combobox') {
+        if (visible || role === 'checkbox' || role === 'textbox' || role === 'searchbox' || role === 'button' || role === 'combobox') {
           const sourceId = getOrAssignId(el);
           const sensitive = isSensitiveInput(el, role);
           const rect = el.getBoundingClientRect();
+          const name = computeName(el);
+          const searchOrHeader = isSearchOrHeaderControl(el, role, name);
 
           let val = null;
           if (!sensitive) {
@@ -336,8 +380,8 @@
             source_id: sourceId,
             frame_id: frameId,
             landmark: computeLandmark(el, frameLabel),
-            role,
-            name: computeName(el),
+            role: role === 'searchbox' ? 'textbox' : role,
+            name,
             description: el.getAttribute('aria-description') || null,
             value: sensitive ? null : val,
             sensitive,
@@ -349,8 +393,9 @@
             expanded: el.hasAttribute('aria-expanded') ? el.getAttribute('aria-expanded') === 'true' : null,
             modal: isModal ? visible : false,
             occluded: visible ? isElementOccluded(el) : false,
-            capabilities: computeCapabilities(el, role),
+            capabilities: computeCapabilities(el, role === 'searchbox' ? 'textbox' : role),
             rect: [Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)],
+            _search_or_header: searchOrHeader,
           });
         }
       }
@@ -379,8 +424,10 @@
   }
 
   function nodePriority(n) {
+    if (pinnedSourceIds.includes(n.source_id)) return 0;
     if (n.modal || n.role === 'dialog' || n.role === 'alert') return 0;
     if (n.focused) return 1;
+    if (n._search_or_header && n.visible) return 1;
     if (
       n.role === 'button' ||
       n.role === 'textbox' ||
@@ -414,11 +461,16 @@
     if (document.body) {
       collectFromRoot(document.body, 'frame_main', null, activeEl, nodes);
     }
+    const totalNodes = nodes.length;
     // Bound huge real-world DOMs (e.g., 1,700-link Wikipedia articles) at the source
     // so Native Messaging frames stay compact (<100 KB) and fast!
     if (nodes.length > MAX_SNAPSHOT_NODES) {
       nodes.sort((a, b) => nodePriority(a) - nodePriority(b));
       nodes = nodes.slice(0, MAX_SNAPSHOT_NODES);
+    }
+    // Strip internal priority helper field before sending over wire
+    for (const n of nodes) {
+      delete n._search_or_header;
     }
     return {
       type: 'snapshot',
@@ -427,7 +479,43 @@
       url: location.href,
       epoch: docEpoch,
       active: document.hasFocus(),
+      total_nodes: totalNodes,
       nodes,
+    };
+  }
+
+  function runLiveFind(query) {
+    const activeEl = deepActiveElement(document);
+    const allNodes = [];
+    if (document.body) {
+      collectFromRoot(document.body, 'frame_main', null, activeEl, allNodes);
+    }
+    const wantRole = query.role ? String(query.role).toLowerCase() : null;
+    const wantName = query.name ? String(query.name).toLowerCase() : null;
+    const exact = Boolean(query.exact_name);
+    const reqVis = Boolean(query.require_visible);
+    const reqEn = Boolean(query.require_enabled);
+    const limit = Math.min(Number(query.max_results || 20), 40);
+
+    const matched = [];
+    for (const n of allNodes) {
+      if (reqVis && !n.visible) continue;
+      if (reqEn && !n.enabled) continue;
+      if (wantRole && n.role.toLowerCase() !== wantRole) continue;
+      if (wantName) {
+        const hay = (n.name || '').toLowerCase();
+        if (exact ? hay !== wantName : !hay.includes(wantName)) continue;
+      }
+      matched.push(n);
+      pinSourceId(n.source_id);
+      if (matched.length >= limit) break;
+    }
+    // Immediately push updated snapshot so daemon ledger mints real NodeRefs for pinned matches!
+    publishNow();
+    return {
+      ok: true,
+      matched_count: matched.length,
+      total_nodes: allNodes.length,
     };
   }
 
@@ -457,7 +545,7 @@
 
     // 3. Interactability & occlusion re-check immediately before dispatch
     const actionType = action.type;
-    if (actionType !== 'scroll_into_view') {
+    if (actionType !== 'scroll_into_view' && actionType !== 'focus') {
       if (!isElementVisible(el)) {
         return {
           type: 'action_response',
@@ -659,8 +747,26 @@
         sendResponse({ ok: true });
         return;
       }
+      if (msg.type === 'live_find') {
+        if (msg.tabId != null) surfaceId = `tab_${msg.tabId}`;
+        const res = runLiveFind(msg.query || {});
+        sendResponse(res);
+        return;
+      }
       if (msg.type === 'read_page') {
+        // If Overleaf's compiler logs pane is visibly open, prioritize reading compiler diagnostics!
+        let logsPane = document.querySelector('.logs-pane, [data-testid="logs-pane"], .pdf-logs, [class*="logs-pane"]');
+        if (!logsPane || !isElementVisible(logsPane)) {
+          const clearBtn = Array.from(document.querySelectorAll('button')).find(
+            (b) => isElementVisible(b) && (b.textContent || '').includes('Clear cached files')
+          );
+          if (clearBtn) {
+            logsPane = clearBtn.closest('section, aside, [role="tabpanel"], [class*="logs"], [class*="pane"]') || clearBtn.parentElement?.parentElement;
+          }
+        }
+        const logsVisible = logsPane && isElementVisible(logsPane);
         const root =
+          (logsVisible ? logsPane : null) ||
           document.querySelector('#mw-content-text .mw-parser-output') ||
           document.querySelector('main') ||
           document.querySelector('article') ||

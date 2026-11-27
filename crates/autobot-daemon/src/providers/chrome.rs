@@ -125,6 +125,11 @@ pub enum ChromeOutboundMessage {
         surface_id: String,
         max_chars: usize,
     },
+    LiveFind {
+        request_id: String,
+        surface_id: String,
+        query: serde_json::Value,
+    },
     RequestSnapshot {
         surface_id: Option<String>,
     },

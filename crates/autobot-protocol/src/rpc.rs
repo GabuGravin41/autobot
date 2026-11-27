@@ -207,6 +207,9 @@ pub struct FindRequest {
     pub near_ref: Option<NodeRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spatial_relation: Option<SpatialRelation>,
+    /// When true (or automatically on 0 matches in a Chrome tab), query the full live DOM bypassing the snapshot cap.
+    #[serde(default)]
+    pub live_dom: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,6 +217,8 @@ pub struct FindResult {
     pub snapshot_sequence: u64,
     pub matches: Vec<UiNode>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,4 +328,77 @@ pub struct PasteRequest {
 pub struct InputOpResult {
     pub ok: bool,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseTimings {
+    pub locate_ms: u64,
+    pub focus_ms: u64,
+    pub dispatch_ms: u64,
+    pub settle_ms: u64,
+    pub verify_ms: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsertTextRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<NodeRef>,
+    pub text: String,
+    /// "insert" | "append" | "replace"
+    #[serde(default = "default_insert_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub pre_keys: Vec<String>,
+    #[serde(default = "default_true_flag")]
+    pub verify: bool,
+}
+
+fn default_insert_mode() -> String {
+    "insert".to_string()
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InsertTextResult {
+    pub ok: bool,
+    pub strategy_used: String,
+    pub verified: bool,
+    pub verification_method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pixel_diff_pct: Option<f64>,
+    pub attempts: u32,
+    pub timings: PhaseTimings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_hints: Vec<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MethodMetrics {
+    pub method: String,
+    pub calls: u64,
+    pub failures: u64,
+    pub fallbacks: u64,
+    pub avg_total_ms: f64,
+    pub max_total_ms: u64,
+    pub avg_dispatch_ms: f64,
+    pub avg_settle_ms: f64,
+    pub avg_verify_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricsSummary {
+    pub telemetry_path: String,
+    pub total_calls: u64,
+    pub total_vision_captures: u64,
+    pub total_fallbacks: u64,
+    pub methods: Vec<MethodMetrics>,
 }

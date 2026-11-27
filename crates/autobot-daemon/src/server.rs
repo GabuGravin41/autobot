@@ -2,19 +2,22 @@ use crate::executor::ActionEngine;
 use crate::ledger::EvidenceLedger;
 use crate::providers::atspi::{check_global_accessibility_readonly, AtSpiProvider};
 use crate::providers::chrome::{ChromeBridge, ChromeOutboundMessage};
-use crate::providers::x11::{parse_window_surface_id, X11Provider};
-use autobot_protocol::action::{ActionRequest, WaitRequest};
-use autobot_protocol::ir::{ProviderKind, VisualRef};
+use crate::providers::x11::{parse_window_surface_id, pixel_diff_pct, X11Provider};
+use crate::telemetry::TelemetryStore;
+use autobot_protocol::action::{ActionRequest, ActionStatus, ActionTarget, UiAction, WaitRequest};
+use autobot_protocol::ir::{ProviderKind, SurfaceKind, VisualRef};
 use autobot_protocol::rpc::{
     decode_rpc_request, encode_rpc_line, DiffRequest, ErrorCode, FindRequest, HotkeyRequest,
-    InputOpResult, InspectRequest, NavigateRequest, PasteRequest, ReadPageRequest, ReadPageResult,
-    RpcRequest, RpcResponse, TabOpResult, TabOpenRequest, TabSwitchRequest, UiStatus, ViewRequest,
-    ViewResult, WindowsResult, MAX_RPC_LINE_BYTES,
+    InputOpResult, InsertTextRequest, InsertTextResult, InspectRequest, NavigateRequest,
+    PasteRequest, PhaseTimings, ReadPageRequest, ReadPageResult, RpcRequest, RpcResponse,
+    TabOpResult, TabOpenRequest, TabSwitchRequest, UiStatus, ViewRequest, ViewResult,
+    WindowsResult, MAX_RPC_LINE_BYTES,
 };
 use autobot_protocol::PROTOCOL_VERSION;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -29,6 +32,7 @@ pub struct DaemonState {
     pub atspi: Option<Arc<AtSpiProvider>>,
     pub views_dir: PathBuf,
     pub a11y_global_enabled: Option<bool>,
+    pub telemetry: Arc<TelemetryStore>,
 }
 
 impl DaemonState {
@@ -89,6 +93,7 @@ impl DaemonState {
                 RpcResponse::ok(req.id, serde_json::to_value(snap).unwrap())
             }
             "ui.find" => {
+                let t0 = Instant::now();
                 let params: FindRequest = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(e) => {
@@ -103,10 +108,86 @@ impl DaemonState {
                 if let Some(ref atspi) = self.atspi {
                     let _ = atspi.refresh_into_ledger(&self.ledger).await;
                 }
-                let res = self.ledger.find(&params);
+                let mut res = self.ledger.find(&params);
+                let mut used_fallback = false;
+                let mut dispatch_ms = 0u64;
+
+                // Resilience fallback: if `--live` requested OR 0 matches on a Chrome tab,
+                // query the entire live DOM bypassing the 350-node snapshot cap and pin matches!
+                if params.live_dom || res.matches.is_empty() {
+                    let target_tab: Option<String> = params
+                        .locator
+                        .surface_id
+                        .clone()
+                        .filter(|s| s.starts_with("tab_"))
+                        .or_else(|| {
+                            let (_, wins) = self.ledger.list_windows();
+                            wins.into_iter()
+                                .find(|w| w.kind == SurfaceKind::BrowserTab && w.is_active_window.is_true())
+                                .map(|w| w.id)
+                        });
+                    if let Some(tab_sid) = target_tab {
+                        let t_live = Instant::now();
+                        let rid = Uuid::new_v4().to_string();
+                        let query = serde_json::json!({
+                            "role": params.locator.role.as_ref().map(|r| format!("{r:?}").to_lowercase()),
+                            "name": params.locator.name,
+                            "exact_name": params.locator.exact_name,
+                            "require_visible": params.locator.require_visible,
+                            "require_enabled": params.locator.require_enabled,
+                            "max_results": params.locator.max_results.max(15),
+                        });
+                        let rep = self
+                            .chrome
+                            .send_control(
+                                ChromeOutboundMessage::LiveFind {
+                                    request_id: rid.clone(),
+                                    surface_id: tab_sid,
+                                    query,
+                                },
+                                rid,
+                                4000,
+                            )
+                            .await;
+                        dispatch_ms = t_live.elapsed().as_millis() as u64;
+                        if rep.ok {
+                            // Give the pinned snapshot push a brief moment to land in the ledger
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                            let rescued = self.ledger.find(&params);
+                            if !rescued.matches.is_empty() {
+                                used_fallback = !params.live_dom;
+                                res = rescued;
+                            } else if let Some(total) = rep
+                                .data
+                                .as_ref()
+                                .and_then(|d| d.get("total_nodes"))
+                                .and_then(|v| v.as_u64())
+                            {
+                                res.repair_hints.push(format!(
+                                    "Full live DOM scan ({total} nodes) found 0 matches. Try `--fuzzy`, broaden `--name`, or run `ui view` to inspect canvas/icon controls."
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if res.matches.is_empty() && res.repair_hints.is_empty() {
+                    res.repair_hints.push(
+                        "No matching control in ledger. Try `--fuzzy`, omit `--role`, or capture `ui view` for visual controls.".to_string(),
+                    );
+                }
+
+                let timings = PhaseTimings {
+                    locate_ms: t0.elapsed().as_millis() as u64,
+                    dispatch_ms,
+                    total_ms: t0.elapsed().as_millis() as u64,
+                    ..Default::default()
+                };
+                self.telemetry.record("ui.find", !res.matches.is_empty(), used_fallback, false, &timings, None);
                 RpcResponse::ok(req.id, serde_json::to_value(res).unwrap())
             }
             "ui.act" => {
+                let t0 = Instant::now();
                 let params: ActionRequest = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(e) => {
@@ -119,6 +200,20 @@ impl DaemonState {
                     }
                 };
                 let res = self.executor.execute(params).await;
+                let total = t0.elapsed().as_millis() as u64;
+                let ok = matches!(
+                    res.status,
+                    ActionStatus::UiConfirmed
+                        | ActionStatus::EffectConfirmed
+                        | ActionStatus::ExternalEffectConfirmed
+                        | ActionStatus::DispatchAcknowledged
+                );
+                let timings = PhaseTimings {
+                    dispatch_ms: res.duration_ms,
+                    total_ms: total,
+                    ..Default::default()
+                };
+                self.telemetry.record("ui.act", ok, false, false, &timings, Some(&res.diagnostic));
                 RpcResponse::ok(req.id, serde_json::to_value(res).unwrap())
             }
             "ui.wait" => {
@@ -169,6 +264,7 @@ impl DaemonState {
                 RpcResponse::ok(req.id, serde_json::json!({ "stopped": false }))
             }
             "ui.view" => {
+                let t0 = Instant::now();
                 let params: ViewRequest = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(e) => {
@@ -217,6 +313,13 @@ impl DaemonState {
                     let g = x11.lock().unwrap();
                     g.capture_png(xid, crop, &annotations, &out_path)
                 };
+                let timings = PhaseTimings {
+                    total_ms: t0.elapsed().as_millis() as u64,
+                    verify_ms: t0.elapsed().as_millis() as u64,
+                    ..Default::default()
+                };
+                self.telemetry
+                    .record("ui.view", cap_res.is_ok(), false, true, &timings, None);
                 match cap_res {
                     Ok((width, height)) => {
                         let vr = ViewResult {
@@ -242,6 +345,7 @@ impl DaemonState {
                 }
             }
             "ui.tab_open" => {
+                let t0 = Instant::now();
                 let params: TabOpenRequest = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid TabOpenRequest", Some(e.to_string())),
@@ -255,9 +359,17 @@ impl DaemonState {
                             url: params.url,
                         },
                         rid,
-                        8000,
+                        12000,
                     )
                     .await;
+                let total = t0.elapsed().as_millis() as u64;
+                let timings = PhaseTimings {
+                    settle_ms: total,
+                    total_ms: total,
+                    ..Default::default()
+                };
+                self.telemetry
+                    .record("ui.tab_open", rep.ok, false, false, &timings, Some(&rep.detail));
                 RpcResponse::ok(
                     req.id,
                     serde_json::to_value(TabOpResult {
@@ -269,6 +381,7 @@ impl DaemonState {
                 )
             }
             "ui.tab_switch" => {
+                let t0 = Instant::now();
                 let params: TabSwitchRequest = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid TabSwitchRequest", Some(e.to_string())),
@@ -285,6 +398,14 @@ impl DaemonState {
                         5000,
                     )
                     .await;
+                let total = t0.elapsed().as_millis() as u64;
+                let timings = PhaseTimings {
+                    focus_ms: total,
+                    total_ms: total,
+                    ..Default::default()
+                };
+                self.telemetry
+                    .record("ui.tab_switch", rep.ok, false, false, &timings, Some(&rep.detail));
                 RpcResponse::ok(
                     req.id,
                     serde_json::to_value(TabOpResult {
@@ -296,6 +417,7 @@ impl DaemonState {
                 )
             }
             "ui.navigate" => {
+                let t0 = Instant::now();
                 let params: NavigateRequest = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid NavigateRequest", Some(e.to_string())),
@@ -310,9 +432,17 @@ impl DaemonState {
                             url: params.url,
                         },
                         rid,
-                        8000,
+                        12000,
                     )
                     .await;
+                let total = t0.elapsed().as_millis() as u64;
+                let timings = PhaseTimings {
+                    settle_ms: total,
+                    total_ms: total,
+                    ..Default::default()
+                };
+                self.telemetry
+                    .record("ui.navigate", rep.ok, false, false, &timings, Some(&rep.detail));
                 RpcResponse::ok(
                     req.id,
                     serde_json::to_value(TabOpResult {
@@ -324,6 +454,7 @@ impl DaemonState {
                 )
             }
             "ui.read" => {
+                let t0 = Instant::now();
                 let params: ReadPageRequest = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid ReadPageRequest", Some(e.to_string())),
@@ -338,9 +469,17 @@ impl DaemonState {
                             max_chars: params.max_chars,
                         },
                         rid,
-                        8000,
+                        10000,
                     )
                     .await;
+                let total = t0.elapsed().as_millis() as u64;
+                let timings = PhaseTimings {
+                    dispatch_ms: total,
+                    total_ms: total,
+                    ..Default::default()
+                };
+                self.telemetry
+                    .record("ui.read", rep.ok, false, false, &timings, Some(&rep.detail));
                 if !rep.ok {
                     return RpcResponse::err(
                         req.id,
@@ -364,6 +503,7 @@ impl DaemonState {
                 if self.executor.is_stopped() {
                     return RpcResponse::err(req.id, ErrorCode::EmergencyStopped, "Emergency stop active", None);
                 }
+                let t0 = Instant::now();
                 let params: HotkeyRequest = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid HotkeyRequest", Some(e.to_string())),
@@ -377,6 +517,14 @@ impl DaemonState {
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                 }
                 let res = x11.lock().unwrap().send_hotkey(target_xid, &params.keys, params.repeat);
+                let total = t0.elapsed().as_millis() as u64;
+                let timings = PhaseTimings {
+                    dispatch_ms: total,
+                    total_ms: total,
+                    ..Default::default()
+                };
+                self.telemetry
+                    .record("ui.hotkey", res.is_ok(), false, false, &timings, None);
                 match res {
                     Ok(detail) => RpcResponse::ok(req.id, serde_json::to_value(InputOpResult { ok: true, detail }).unwrap()),
                     Err(e) => RpcResponse::err(req.id, ErrorCode::FocusUnverified, e, None),
@@ -386,6 +534,7 @@ impl DaemonState {
                 if self.executor.is_stopped() {
                     return RpcResponse::err(req.id, ErrorCode::EmergencyStopped, "Emergency stop active", None);
                 }
+                let t0 = Instant::now();
                 let params: PasteRequest = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(e) => return RpcResponse::err(req.id, ErrorCode::InvalidArgument, "Invalid PasteRequest", Some(e.to_string())),
@@ -393,22 +542,9 @@ impl DaemonState {
                 let Some(ref x11) = self.x11 else {
                     return RpcResponse::err(req.id, ErrorCode::ProviderUnavailable, "X11 provider unavailable", None);
                 };
-                // 1. Set X11 CLIPBOARD safely via xsel
-                let mut child = match std::process::Command::new("xsel")
-                    .args(["--clipboard", "--input"])
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return RpcResponse::err(req.id, ErrorCode::InternalError, "xsel clipboard helper unavailable", Some(e.to_string()));
-                    }
-                };
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(params.text.as_bytes());
+                if let Err(e) = set_x11_clipboard(&params.text) {
+                    return RpcResponse::err(req.id, ErrorCode::InternalError, "xsel clipboard helper unavailable", Some(e));
                 }
-                let _ = child.wait();
 
                 // 2. Focus requested top-level window & verify focus before XTEST
                 let target_xid = params.window_id.as_deref().and_then(parse_window_surface_id);
@@ -422,7 +558,16 @@ impl DaemonState {
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(45)).await;
                 }
-                match x11.lock().unwrap().send_hotkey(target_xid, "ctrl+v", 1) {
+                let res = x11.lock().unwrap().send_hotkey(target_xid, "ctrl+v", 1);
+                let total = t0.elapsed().as_millis() as u64;
+                let timings = PhaseTimings {
+                    dispatch_ms: total,
+                    total_ms: total,
+                    ..Default::default()
+                };
+                self.telemetry
+                    .record("ui.paste", res.is_ok(), false, false, &timings, None);
+                match res {
                     Ok(detail) => RpcResponse::ok(
                         req.id,
                         serde_json::to_value(InputOpResult {
@@ -434,6 +579,28 @@ impl DaemonState {
                     Err(e) => RpcResponse::err(req.id, ErrorCode::FocusUnverified, e, None),
                 }
             }
+            "ui.insert" => {
+                if self.executor.is_stopped() {
+                    return RpcResponse::err(req.id, ErrorCode::EmergencyStopped, "Emergency stop active", None);
+                }
+                let params: InsertTextRequest = match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return RpcResponse::err(
+                            req.id,
+                            ErrorCode::InvalidArgument,
+                            "Invalid InsertTextRequest",
+                            Some(e.to_string()),
+                        )
+                    }
+                };
+                let res = self.execute_tiered_insert(params).await;
+                RpcResponse::ok(req.id, serde_json::to_value(res).unwrap())
+            }
+            "ui.metrics" => {
+                let summary = self.telemetry.summary();
+                RpcResponse::ok(req.id, serde_json::to_value(summary).unwrap())
+            }
             other => RpcResponse::err(
                 req.id,
                 ErrorCode::MethodNotFound,
@@ -442,6 +609,349 @@ impl DaemonState {
             ),
         }
     }
+
+    async fn execute_tiered_insert(&self, params: InsertTextRequest) -> InsertTextResult {
+        let t_total = Instant::now();
+        let mut timings = PhaseTimings::default();
+        let mut repair_hints = Vec::new();
+        let mode = params.mode.to_ascii_lowercase();
+
+        // 1. Inspect optional target_ref
+        let t_loc = Instant::now();
+        let target_node = params
+            .target_ref
+            .as_ref()
+            .and_then(|nr| self.ledger.validate_handle(nr).ok())
+            .map(|(n, _)| n);
+        let before_dom_val = target_node
+            .as_ref()
+            .and_then(|n| n.value.value.clone());
+
+        // Resolve X11 target window (explicit or auto-detect active/Chrome window)
+        let resolved_xid: Option<u32> = params
+            .window_id
+            .as_deref()
+            .and_then(parse_window_surface_id)
+            .or_else(|| {
+                if let Some(ref x11) = self.x11 {
+                    let g = x11.lock().unwrap();
+                    let wins = g.enumerate_windows(self.ledger.sequence());
+                    // Prefer a Chrome window if inserting into a browser tab, else active window
+                    wins.iter()
+                        .find(|w| {
+                            w.title.to_ascii_lowercase().contains("chrome")
+                                || w.app_name.to_ascii_lowercase().contains("chrome")
+                        })
+                        .or_else(|| wins.iter().find(|w| w.is_active_window.is_true()))
+                        .and_then(|w| parse_window_surface_id(&w.id))
+                } else {
+                    None
+                }
+            });
+        timings.locate_ms = t_loc.elapsed().as_millis() as u64;
+
+        // Tier 1: Direct DOM set_value for simple inputs/textareas in replace mode
+        let is_complex_editor = target_node.as_ref().map(|n| {
+            let name_l = n.name.as_deref().unwrap_or("").to_ascii_lowercase();
+            name_l.contains("document content") || name_l.contains("source editor") || name_l.contains("codemirror")
+        }).unwrap_or(false);
+
+        if let (Some(nr), Some(ref node)) = (&params.target_ref, &target_node) {
+            if !is_complex_editor
+                && mode == "replace"
+                && params.pre_keys.is_empty()
+                && params.text.len() <= 4096
+                && matches!(
+                    node.role,
+                    autobot_protocol::ir::UiRole::TextField | autobot_protocol::ir::UiRole::TextArea
+                )
+            {
+                let t_disp = Instant::now();
+                let act_res = self
+                    .executor
+                    .execute(ActionRequest {
+                        request_id: Uuid::new_v4(),
+                        based_on_sequence: None,
+                        target: ActionTarget::Ref(nr.clone()),
+                        action: UiAction::SetValue {
+                            value: params.text.clone(),
+                            sensitive: false,
+                        },
+                        preconditions: vec![],
+                        postconditions: vec![],
+                        timeout_ms: 3000,
+                        prefer_physical: false,
+                        approval: None,
+                    })
+                    .await;
+                timings.dispatch_ms = t_disp.elapsed().as_millis() as u64;
+                if matches!(
+                    act_res.status,
+                    ActionStatus::UiConfirmed
+                        | ActionStatus::EffectConfirmed
+                        | ActionStatus::ExternalEffectConfirmed
+                        | ActionStatus::DispatchAcknowledged
+                ) {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    timings.settle_ms = 80;
+                    let t_ver = Instant::now();
+                    let after_val = self
+                        .ledger
+                        .validate_handle(nr)
+                        .ok()
+                        .and_then(|(n, _)| n.value.value);
+                    let verified = after_val.as_deref() == Some(params.text.as_str());
+                    timings.verify_ms = t_ver.elapsed().as_millis() as u64;
+                    if verified || !params.verify {
+                        timings.total_ms = t_total.elapsed().as_millis() as u64;
+                        self.telemetry.record("ui.insert", true, false, false, &timings, Some("dom_set_value"));
+                        return InsertTextResult {
+                            ok: true,
+                            strategy_used: "dom_set_value".to_string(),
+                            verified,
+                            verification_method: if verified { "dom_value_delta" } else { "unverified" }.to_string(),
+                            pixel_diff_pct: None,
+                            attempts: 1,
+                            timings,
+                            repair_hints,
+                            detail: format!("Direct DOM set_value inserted {} bytes", params.text.len()),
+                        };
+                    }
+                }
+            }
+        }
+
+        // Tier 2: Clipboard + XKB-spaced Ctrl+V + Local Canvas Pixel-Diff / DOM Delta Verification
+        let Some(ref x11) = self.x11 else {
+            timings.total_ms = t_total.elapsed().as_millis() as u64;
+            repair_hints.push("X11 provider unavailable; cannot run clipboard paste fallback.".to_string());
+            self.telemetry.record("ui.insert", false, false, false, &timings, Some("no_x11"));
+            return InsertTextResult {
+                ok: false,
+                strategy_used: "none".to_string(),
+                verified: false,
+                verification_method: "unverified".to_string(),
+                pixel_diff_pct: None,
+                attempts: 0,
+                timings,
+                repair_hints,
+                detail: "X11 provider unavailable".to_string(),
+            };
+        };
+
+        // Focus DOM target if provided, then focus X11 window
+        let t_foc = Instant::now();
+        if let Some(ref nr) = params.target_ref {
+            let _ = self
+                .executor
+                .execute(ActionRequest {
+                    request_id: Uuid::new_v4(),
+                    based_on_sequence: None,
+                    target: ActionTarget::Ref(nr.clone()),
+                    action: UiAction::Focus,
+                    preconditions: vec![],
+                    postconditions: vec![],
+                    timeout_ms: 2000,
+                    prefer_physical: false,
+                    approval: None,
+                })
+                .await;
+        }
+        if let Some(xid) = resolved_xid {
+            let _ = x11.lock().unwrap().focus_window(xid);
+            // Allow window manager raise/focus animation to settle cleanly before before-frame capture
+            tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        }
+        timings.focus_ms = t_foc.elapsed().as_millis() as u64;
+
+        // Build full pre-key list from mode + explicit pre_keys
+        let mut keys_before: Vec<String> = Vec::new();
+        if mode == "append" {
+            keys_before.push("ctrl+end".to_string());
+        } else if mode == "replace" {
+            keys_before.push("ctrl+a".to_string());
+            keys_before.push("BackSpace".to_string());
+        }
+        keys_before.extend(params.pre_keys.iter().cloned());
+
+        let mut attempts: u32 = 0;
+        let mut verified = false;
+        let mut verification_method = "unverified".to_string();
+        let mut last_pixel_diff: Option<f64> = None;
+        let mut strategy_used = "clipboard_ctrl_v".to_string();
+        let mut used_fallback = false;
+
+        for attempt in 1..=2u32 {
+            attempts = attempt;
+            if attempt == 2 {
+                // Tier 3 automatic fallback: click center of window content area to force focus!
+                used_fallback = true;
+                strategy_used = "clipboard_ctrl_v_focus_retry".to_string();
+                if let Some(xid) = resolved_xid {
+                    let center_rect = x11.lock().unwrap().window_content_center(xid);
+                    if let Some(rect) = center_rect {
+                        let _ = x11.lock().unwrap().physical_click(Some(xid), rect);
+                        tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+                    }
+                }
+            }
+
+            // Capture local before-frame in memory (~10 ms)
+            let t_ver_pre = Instant::now();
+            let before_frame = if params.verify {
+                x11.lock().unwrap().capture_raw_bgra(resolved_xid, None).ok()
+            } else {
+                None
+            };
+            timings.verify_ms += t_ver_pre.elapsed().as_millis() as u64;
+
+            let t_disp = Instant::now();
+            if let Err(e) = set_x11_clipboard(&params.text) {
+                timings.total_ms = t_total.elapsed().as_millis() as u64;
+                repair_hints.push("Install `xsel` or ensure X11 CLIPBOARD is writable.".to_string());
+                self.telemetry.record("ui.insert", false, used_fallback, false, &timings, Some(&e));
+                return InsertTextResult {
+                    ok: false,
+                    strategy_used,
+                    verified: false,
+                    verification_method,
+                    pixel_diff_pct: None,
+                    attempts,
+                    timings,
+                    repair_hints,
+                    detail: format!("Clipboard error: {e}"),
+                };
+            }
+            for pre in &keys_before {
+                if let Err(e) = x11.lock().unwrap().send_hotkey(resolved_xid, pre, 1) {
+                    timings.total_ms = t_total.elapsed().as_millis() as u64;
+                    repair_hints.push("Window lost focus before pre-key; refocus target window and retry.".to_string());
+                    self.telemetry.record("ui.insert", false, used_fallback, false, &timings, Some(&e));
+                    return InsertTextResult {
+                        ok: false,
+                        strategy_used,
+                        verified: false,
+                        verification_method,
+                        pixel_diff_pct: None,
+                        attempts,
+                        timings,
+                        repair_hints,
+                        detail: e,
+                    };
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+            }
+            if let Err(e) = x11.lock().unwrap().send_hotkey(resolved_xid, "ctrl+v", 1) {
+                timings.total_ms = t_total.elapsed().as_millis() as u64;
+                repair_hints.push("Window lost focus before Ctrl+V; refocus target window and retry.".to_string());
+                self.telemetry.record("ui.insert", false, used_fallback, false, &timings, Some(&e));
+                return InsertTextResult {
+                    ok: false,
+                    strategy_used,
+                    verified: false,
+                    verification_method,
+                    pixel_diff_pct: None,
+                    attempts,
+                    timings,
+                    repair_hints,
+                    detail: e,
+                };
+            }
+            timings.dispatch_ms += t_disp.elapsed().as_millis() as u64;
+
+            if !params.verify {
+                verified = false;
+                verification_method = "unverified".to_string();
+                break;
+            }
+
+            // Settle & verify locally (zero LLM tokens!)
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            timings.settle_ms += 300;
+
+            let t_ver = Instant::now();
+            let has_live_dom_value = before_dom_val.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+            // Check 1: DOM value delta (authoritative for CodeMirror / contenteditable / textarea)
+            if let Some(ref nr) = params.target_ref {
+                if let Ok((after_node, _)) = self.ledger.validate_handle(nr) {
+                    if after_node.value.value != before_dom_val
+                        && after_node.value.value.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+                    {
+                        verified = true;
+                        verification_method = "dom_value_delta".to_string();
+                    }
+                }
+            }
+            // Check 2: Local Rust canvas pixel-diff (for canvas editors like Google Docs where DOM value is not exposed)
+            if let Some((_, _, ref before_bytes)) = before_frame {
+                if let Ok((_, _, after_bytes)) = x11.lock().unwrap().capture_raw_bgra(resolved_xid, None) {
+                    let pct = (pixel_diff_pct(before_bytes, &after_bytes) * 100.0).round() / 100.0;
+                    last_pixel_diff = Some(pct);
+                    if !verified && !has_live_dom_value && pct >= 0.02 {
+                        verified = true;
+                        verification_method = "canvas_pixel_diff".to_string();
+                    }
+                }
+            }
+            timings.verify_ms += t_ver.elapsed().as_millis() as u64;
+
+            if verified {
+                break;
+            }
+        }
+
+        timings.total_ms = t_total.elapsed().as_millis() as u64;
+        let ok = if params.verify { verified } else { true };
+        if !ok {
+            repair_hints.push(
+                "Editor pixels and DOM value were unchanged after 2 attempts. Verify the editor surface is focused (`ui view`), check for blocking modals, or click inside the editor first.".to_string(),
+            );
+        }
+        let detail = if ok {
+            format!(
+                "Inserted {} bytes via {} (verified={}, method={}, pixel_diff={:?}%, attempts={})",
+                params.text.len(),
+                strategy_used,
+                verified,
+                verification_method,
+                last_pixel_diff,
+                attempts
+            )
+        } else {
+            format!(
+                "Insert verification FAILED after {attempts} attempts (pixel_diff={:?}%)",
+                last_pixel_diff
+            )
+        };
+        self.telemetry
+            .record("ui.insert", ok, used_fallback, false, &timings, Some(&strategy_used));
+
+        InsertTextResult {
+            ok,
+            strategy_used,
+            verified,
+            verification_method,
+            pixel_diff_pct: last_pixel_diff,
+            attempts,
+            timings,
+            repair_hints,
+            detail,
+        }
+    }
+}
+
+fn set_x11_clipboard(text: &str) -> Result<(), String> {
+    let mut child = std::process::Command::new("xsel")
+        .args(["--clipboard", "--input"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let _ = child.wait();
+    Ok(())
 }
 
 pub fn default_socket_path() -> PathBuf {
@@ -655,6 +1165,12 @@ pub async fn build_daemon_state(
         policy_mode,
     );
 
+    let telemetry_path = views_dir
+        .parent()
+        .unwrap_or(&views_dir)
+        .join("telemetry.jsonl");
+    let telemetry = Arc::new(TelemetryStore::new(telemetry_path));
+
     Arc::new(DaemonState {
         ledger,
         chrome,
@@ -663,6 +1179,7 @@ pub async fn build_daemon_state(
         atspi,
         views_dir,
         a11y_global_enabled: a11y_global,
+        telemetry,
     })
 }
 

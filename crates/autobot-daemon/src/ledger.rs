@@ -833,6 +833,7 @@ impl EvidenceLedger {
             snapshot_sequence: g.sequence,
             matches,
             truncated,
+            repair_hints: Vec::new(),
         }
     }
 

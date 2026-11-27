@@ -3,7 +3,9 @@ use crate::format;
 use autobot_protocol::action::ActionResult;
 use autobot_protocol::diff::UiDiff;
 use autobot_protocol::ir::UiSnapshot;
-use autobot_protocol::rpc::{FindResult, UiStatus, WindowsResult};
+use autobot_protocol::rpc::{
+    FindResult, InsertTextResult, MetricsSummary, UiStatus, WindowsResult,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -87,6 +89,14 @@ pub fn run_mcp_stdio(socket_path: &Path) -> Result<(), String> {
                     "ui_history" => Some("ui.history"),
                     "ui_stop" => Some("ui.stop"),
                     "ui_view" => Some("ui.view"),
+                    "ui_tab_open" => Some("ui.tab_open"),
+                    "ui_tab_switch" => Some("ui.tab_switch"),
+                    "ui_navigate" => Some("ui.navigate"),
+                    "ui_read" => Some("ui.read"),
+                    "ui_hotkey" => Some("ui.hotkey"),
+                    "ui_paste" => Some("ui.paste"),
+                    "ui_insert" => Some("ui.insert"),
+                    "ui_metrics" => Some("ui.metrics"),
                     _ => None,
                 };
                 match rpc_method {
@@ -158,6 +168,12 @@ fn render_compact_mcp(tool_name: &str, val: &Value) -> String {
             .unwrap_or_else(|_| serde_json::to_string(val).unwrap_or_default()),
         "ui_diff" => serde_json::from_value::<UiDiff>(val.clone())
             .map(|d| format::format_diff(&d))
+            .unwrap_or_else(|_| serde_json::to_string(val).unwrap_or_default()),
+        "ui_insert" => serde_json::from_value::<InsertTextResult>(val.clone())
+            .map(|r| format::format_insert(&r))
+            .unwrap_or_else(|_| serde_json::to_string(val).unwrap_or_default()),
+        "ui_metrics" => serde_json::from_value::<MetricsSummary>(val.clone())
+            .map(|m| format::format_metrics(&m))
             .unwrap_or_else(|_| serde_json::to_string(val).unwrap_or_default()),
         _ => serde_json::to_string_pretty(val).unwrap_or_default(),
     }
@@ -262,6 +278,48 @@ fn tool_definitions() -> Value {
                     "annotate": { "type": "boolean" }
                 }
             }
+        },
+        {
+            "name": "ui_tab_open",
+            "description": "Open a new browser tab at a URL and wait until ready.",
+            "inputSchema": { "type": "object", "required": ["url"], "properties": { "url": { "type": "string" } } }
+        },
+        {
+            "name": "ui_tab_switch",
+            "description": "Switch active Chrome tab by surface_id (e.g. tab_123).",
+            "inputSchema": { "type": "object", "required": ["surface_id"], "properties": { "surface_id": { "type": "string" } } }
+        },
+        {
+            "name": "ui_navigate",
+            "description": "Navigate an existing browser tab to a URL and wait until page/content-script ready.",
+            "inputSchema": { "type": "object", "required": ["surface_id", "url"], "properties": { "surface_id": { "type": "string" }, "url": { "type": "string" } } }
+        },
+        {
+            "name": "ui_read",
+            "description": "Read clean readable text from a browser tab (including Wikipedia articles and open Overleaf compiler logs).",
+            "inputSchema": { "type": "object", "required": ["surface_id"], "properties": { "surface_id": { "type": "string" }, "max_chars": { "type": "integer" } } }
+        },
+        {
+            "name": "ui_insert",
+            "description": "Tiered self-verifying text insertion (DOM set_value -> Clipboard+Ctrl+V -> Focus-retry) with local DOM-delta and canvas pixel-diff verification.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "target_ref": { "type": "object" },
+                    "surface_id": { "type": "string" },
+                    "window_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["insert", "append", "replace"] },
+                    "pre_keys": { "type": "array", "items": { "type": "string" } },
+                    "verify": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "ui_metrics",
+            "description": "Retrieve phase-level latency telemetry, fallback counts, and vision capture counts recorded by autobotd.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }

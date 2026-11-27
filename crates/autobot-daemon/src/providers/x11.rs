@@ -285,6 +285,78 @@ impl X11Provider {
         Ok((w as u32, h as u32))
     }
 
+    /// Fast in-memory X11 GetImage returning raw BGRX bytes (zero PNG encoding, ~10 ms).
+    /// Used by AutoBot's self-verifying `ui.insert` subsystem to detect canvas mutations locally
+    /// without invoking a multimodal LLM!
+    pub fn capture_raw_bgra(
+        &self,
+        surface_xid: Option<Window>,
+        crop: Option<Rect>,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let target_rect = if let Some(r) = crop {
+            if r.coordinate_space != CoordinateSpace::X11RootPixels {
+                return Err("capture crop must be in X11RootPixels".to_string());
+            }
+            r
+        } else if let Some(xid) = surface_xid {
+            self.window_bounds(xid)
+                .ok_or_else(|| format!("unable to read bounds for window 0x{xid:x}"))?
+        } else {
+            let geom = self
+                .conn
+                .get_geometry(self.root)
+                .map_err(|e| e.to_string())?
+                .reply()
+                .map_err(|e| e.to_string())?;
+            Rect {
+                x: 0,
+                y: 0,
+                width: geom.width as u32,
+                height: geom.height as u32,
+                coordinate_space: CoordinateSpace::X11RootPixels,
+            }
+        };
+
+        let root_geom = self
+            .conn
+            .get_geometry(self.root)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?;
+
+        let x = target_rect.x.clamp(0, root_geom.width as i32 - 1);
+        let y = target_rect.y.clamp(0, root_geom.height as i32 - 1);
+        let w = (target_rect.width as i32)
+            .min(root_geom.width as i32 - x)
+            .max(1) as u16;
+        let h = (target_rect.height as i32)
+            .min(root_geom.height as i32 - y)
+            .max(1) as u16;
+
+        let img = self
+            .conn
+            .get_image(ImageFormat::Z_PIXMAP, self.root, x as i16, y as i16, w, h, u32::MAX)
+            .map_err(|e| format!("X11 GetImage failed: {e}"))?
+            .reply()
+            .map_err(|e| format!("X11 GetImage reply failed: {e}"))?;
+
+        Ok((w as u32, h as u32, img.data))
+    }
+
+    /// Return a safe click target near the center of a window's content area (below top chrome/toolbars).
+    pub fn window_content_center(&self, xid: Window) -> Option<Rect> {
+        let b = self.window_bounds(xid)?;
+        let cx = b.x + (b.width as i32) / 2;
+        let cy = b.y + ((b.height as i32) * 55) / 100;
+        Some(Rect {
+            x: cx.saturating_sub(2),
+            y: cy.saturating_sub(2),
+            width: 4,
+            height: 4,
+            coordinate_space: CoordinateSpace::X11RootPixels,
+        })
+    }
+
     /// Physical XTEST click gated by immediate active-window verification and X11RootPixels check.
     pub fn physical_click(&self, expected_window: Option<Window>, rect: Rect) -> DispatchOutcome {
         if !self.xtest_available {
@@ -634,4 +706,49 @@ fn get_string_prop(conn: &RustConnection, win: Window, prop: Atom, ty: Atom) -> 
         return None;
     }
     Some(String::from_utf8_lossy(&reply.value).into_owned())
+}
+
+/// Fast sampled pixel-difference percentage between two BGRX frame buffers (0.0 ..= 100.0).
+/// Samples every 4th pixel for <2 ms runtime on 1080p frames; ignores sub-threshold noise (<=8 per channel).
+pub fn pixel_diff_pct(before: &[u8], after: &[u8]) -> f64 {
+    let len = before.len().min(after.len());
+    let total_pixels = len / 4;
+    if total_pixels == 0 {
+        return 0.0;
+    }
+    let mut sampled: u64 = 0;
+    let mut changed: u64 = 0;
+    let mut idx = 0usize;
+    while idx + 2 < len {
+        sampled += 1;
+        let db = before[idx].abs_diff(after[idx]);
+        let dg = before[idx + 1].abs_diff(after[idx + 1]);
+        let dr = before[idx + 2].abs_diff(after[idx + 2]);
+        if db > 8 || dg > 8 || dr > 8 {
+            changed += 1;
+        }
+        idx += 16; // stride = 4 pixels * 4 bytes
+    }
+    if sampled == 0 {
+        return 0.0;
+    }
+    ((changed as f64) * 100.0) / (sampled as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pixel_diff_pct;
+
+    #[test]
+    fn pixel_diff_detects_canvas_change_and_ignores_identical_frames() {
+        let a = vec![255u8; 4 * 100];
+        let mut b = a.clone();
+        assert_eq!(pixel_diff_pct(&a, &b), 0.0);
+        // Modify 5 sampled pixels (stride 16 bytes -> indices 0, 16, 32, 48, 64)
+        for i in 0..5 {
+            b[i * 16] = 10;
+        }
+        let pct = pixel_diff_pct(&a, &b);
+        assert!(pct > 15.0 && pct < 25.0, "expected ~20%, got {pct}");
+    }
 }

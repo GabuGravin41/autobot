@@ -217,6 +217,7 @@ impl ActionEngine {
                     locator: loc.clone(),
                     near_ref: None,
                     spatial_relation: None,
+                    live_dom: false,
                 });
                 if found.matches.is_empty() {
                     let hints = vec![RepairHint {
@@ -995,6 +996,7 @@ impl ActionEngine {
                             locator: loc.clone(),
                             near_ref: None,
                             spatial_relation: None,
+                            live_dom: false,
                         });
                         if f.matches.len() == 1 {
                             Some(f.matches[0].clone())
@@ -1053,6 +1055,7 @@ impl ActionEngine {
                     locator: locator.clone(),
                     near_ref: None,
                     spatial_relation: None,
+                    live_dom: false,
                 });
                 let ok = !found.matches.is_empty();
                 PostconditionVerdict {
@@ -1072,6 +1075,7 @@ impl ActionEngine {
                                 locator: loc.clone(),
                                 near_ref: None,
                                 spatial_relation: None,
+                                live_dom: false,
                             })
                             .matches
                             .is_empty()
@@ -1100,6 +1104,7 @@ impl ActionEngine {
                     locator: scoped,
                     near_ref: None,
                     spatial_relation: None,
+                    live_dom: false,
                 });
                 let mut observed = String::new();
                 let mut ok = false;
@@ -1155,6 +1160,7 @@ impl ActionEngine {
                             locator: loc.clone(),
                             near_ref: None,
                             spatial_relation: None,
+                            live_dom: false,
                         })
                         .matches
                         .iter()

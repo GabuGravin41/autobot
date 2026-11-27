@@ -66,6 +66,48 @@ function parseTabId(surfaceId) {
   return m ? Number(m[1]) : null;
 }
 
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sendMessageWithRetry(tabId, payload, retries = 8, delayMs = 250) {
+  let lastErr = null;
+  for (let i = 0; i < retries; i++) {
+    try {
+      return await chrome.tabs.sendMessage(tabId, payload, { frameId: 0 });
+    } catch (e) {
+      lastErr = e;
+      if (i + 1 < retries) {
+        await sleepMs(delayMs);
+      }
+    }
+  }
+  throw lastErr || new Error('Content script unreachable');
+}
+
+async function waitForTabReady(tabId, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      const isHttp = tab.url && /^https?:\/\//.test(tab.url);
+      if (tab.status === 'complete') {
+        if (!isHttp) return { ready: true, url: tab.url || '' };
+        try {
+          await chrome.tabs.sendMessage(tabId, { type: 'request_snapshot', tabId }, { frameId: 0 });
+          return { ready: true, url: tab.url || '' };
+        } catch {
+          // Content script may still be initializing right at document_idle
+        }
+      }
+    } catch {
+      return { ready: false, url: '' };
+    }
+    await sleepMs(150);
+  }
+  return { ready: false, url: '' };
+}
+
 async function requestActiveTabSnapshot() {
   try {
     const tabs = await chrome.tabs.query({ active: true });
@@ -97,12 +139,13 @@ async function handleDaemonMessage(msg) {
       if (tab.windowId != null) {
         await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
       }
+      const readyInfo = await waitForTabReady(tab.id, 9000);
       sendToDaemon({
         type: 'control_response',
         request_id: msg.request_id,
         ok: true,
         surface_id: `tab_${tab.id}`,
-        detail: `Opened tab_${tab.id} at ${msg.url}`,
+        detail: `Opened tab_${tab.id} at ${readyInfo.url || msg.url} (ready=${readyInfo.ready})`,
       });
     } catch (e) {
       sendToDaemon({
@@ -126,7 +169,7 @@ async function handleDaemonMessage(msg) {
       if (tab.windowId != null) {
         await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
       }
-      chrome.tabs.sendMessage(tabId, { type: 'request_snapshot', tabId }, { frameId: 0 }).catch(() => {});
+      await sendMessageWithRetry(tabId, { type: 'request_snapshot', tabId }, 3, 120).catch(() => {});
       sendToDaemon({
         type: 'control_response',
         request_id: msg.request_id,
@@ -148,15 +191,39 @@ async function handleDaemonMessage(msg) {
     }
     try {
       await chrome.tabs.update(tabId, { url: msg.url, active: true });
+      await sleepMs(150);
+      const readyInfo = await waitForTabReady(tabId, 9000);
       sendToDaemon({
         type: 'control_response',
         request_id: msg.request_id,
         ok: true,
         surface_id: `tab_${tabId}`,
-        detail: `Navigating tab_${tabId} to ${msg.url}`,
+        detail: `Navigated tab_${tabId} to ${readyInfo.url || msg.url} (ready=${readyInfo.ready})`,
       });
     } catch (e) {
       sendToDaemon({ type: 'control_response', request_id: msg.request_id, ok: false, detail: String(e) });
+    }
+    return;
+  }
+
+  if (msg.type === 'live_find') {
+    const tabId = parseTabId(msg.surface_id);
+    if (tabId == null) {
+      sendToDaemon({ type: 'control_response', request_id: msg.request_id, ok: false, detail: `Invalid surface_id '${msg.surface_id}'` });
+      return;
+    }
+    try {
+      const data = await sendMessageWithRetry(tabId, { type: 'live_find', tabId, query: msg.query || {} }, 6, 200);
+      sendToDaemon({
+        type: 'control_response',
+        request_id: msg.request_id,
+        ok: true,
+        surface_id: `tab_${tabId}`,
+        detail: 'ok',
+        data,
+      });
+    } catch (e) {
+      sendToDaemon({ type: 'control_response', request_id: msg.request_id, ok: false, detail: `Live DOM search failed: ${String(e)}` });
     }
     return;
   }
@@ -168,7 +235,7 @@ async function handleDaemonMessage(msg) {
       return;
     }
     try {
-      const data = await chrome.tabs.sendMessage(tabId, { type: 'read_page', max_chars: msg.max_chars || 12000 }, { frameId: 0 });
+      const data = await sendMessageWithRetry(tabId, { type: 'read_page', max_chars: msg.max_chars || 12000 }, 8, 250);
       sendToDaemon({
         type: 'control_response',
         request_id: msg.request_id,

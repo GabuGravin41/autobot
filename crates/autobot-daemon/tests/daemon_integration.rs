@@ -199,6 +199,7 @@ async fn full_lifecycle_invariants_test() {
                 },
                 near_ref: None,
                 spatial_relation: None,
+                live_dom: false,
             })
             .unwrap(),
         )
@@ -274,6 +275,7 @@ async fn full_lifecycle_invariants_test() {
                 },
                 near_ref: None,
                 spatial_relation: None,
+                live_dom: false,
             })
             .unwrap(),
         )
